@@ -1,6 +1,7 @@
 package com.nutrilens.app
 
 import android.app.Application
+import com.nutrilens.app.ai.NanoSpend
 import com.nutrilens.app.bg.ReminderSync
 import com.nutrilens.app.notifications.NotificationHelper
 import kotlinx.coroutines.CoroutineScope
@@ -14,6 +15,7 @@ class NutriLensApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        NanoSpend.initialize(this)
         NotificationHelper.ensureChannels(this)
         appScope.launch {
             ReminderSync.sync(this@NutriLensApplication)

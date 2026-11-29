@@ -255,12 +255,20 @@ object NanoGptApi {
         cont.invokeOnCancellation { call.cancel() }
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
+                if (request.method == "POST") NanoSpend.record(null)
                 if (cont.isActive) cont.resumeWithException(readableNetworkError(e))
             }
 
             override fun onResponse(call: Call, response: Response) {
                 response.use { resp ->
-                    val body = resp.body?.string().orEmpty()
+                    val body = try {
+                        resp.body?.string().orEmpty()
+                    } catch (e: IOException) {
+                        if (request.method == "POST") NanoSpend.record(null)
+                        if (cont.isActive) cont.resumeWithException(readableNetworkError(e))
+                        return
+                    }
+                    if (request.method == "POST") NanoSpend.record(body)
                     if (resp.isSuccessful) {
                         cont.resume(body)
                     } else {
