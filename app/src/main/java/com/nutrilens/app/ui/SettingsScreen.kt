@@ -22,6 +22,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import com.nutrilens.app.ui.theme.NutriTheme
 import com.nutrilens.app.ui.theme.macroPalette
 
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
+import com.nutrilens.app.ai.NanoSpend
 import android.app.Application
 import android.content.Context
 import android.content.Intent
@@ -297,6 +300,15 @@ fun SettingsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    var spendReport by remember { mutableStateOf<String?>(null) }
+    spendReport?.let { report ->
+        AlertDialog(
+            onDismissRequest = { spendReport = null },
+            title = { Text("Расходы NanoGPT") },
+            text = { Text(report, Modifier.verticalScroll(rememberScrollState())) },
+            confirmButton = { TextButton(onClick = { spendReport = null }) { Text("Закрыть") } }
+        )
+    }
     var timePickerFor by remember { mutableStateOf<ReminderKind?>(null) }
 
     val exportLauncher = rememberLauncherForActivityResult(
@@ -662,6 +674,9 @@ fun SettingsScreen(
                 Spacer(Modifier.height(8.dp))
                 Text(
                     "Текущая версия: ${BuildConfig.VERSION_NAME}",
+                    modifier = Modifier.pointerInput(Unit) {
+                        detectTapGestures(onLongPress = { spendReport = NanoSpend.report() })
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
