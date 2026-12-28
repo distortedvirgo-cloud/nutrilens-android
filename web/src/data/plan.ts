@@ -7,7 +7,7 @@ import {
 } from './db'
 import { activityFactor, bodyProfile, fatGoalOn, livePlan } from './body'
 import { type DataStatus, type FatPlan, type PlanInput, PLAN, activityFromSteps, addIsoDays, assessData, computePlan, parsePace, planDue } from './fatplan'
-import { type CheckIn, type Ratings, CHECKIN, buildCheckin, checkinDue, checkinPeriod, fatConfirm, nextCheckinDate, trendByCount, trendSeries } from './checkin'
+import { type CheckIn, type Ratings, CHECKIN, buildCheckin, checkinPeriod, fatConfirm, nextCheckinDate, trendByCount, trendSeries } from './checkin'
 import { iso } from './insights'
 import { type DayGrade, SCORE, gradeDay } from './dayscore'
 import {
@@ -154,6 +154,12 @@ export interface CheckinStatus {
   last: CheckIn | null
 }
 
+// Период итогов не короче недели. Дождёмся целой недели после паузы,
+// иначе в него попадут дни питания на поддержании.
+function nextAfterResume(date: string, weekday: number) {
+  return nextCheckinDate(addIsoDays(date, CHECKIN.minPeriod - CHECKIN.minGapDays), weekday)
+}
+
 /** Пора ли чек-ин; null — режим выключен или плана ещё нет (нечего подводить). На паузе чек-ин не ждёт. */
 export async function checkinStatus(s?: Settings): Promise<CheckinStatus | null> {
   s ??= await getSettings()
@@ -163,8 +169,11 @@ export async function checkinStatus(s?: Settings): Promise<CheckinStatus | null>
   let anchor = last?.date ?? s.fatPlan.date
   if (s.program && s.program.startDate > anchor) anchor = s.program.startDate
   const today = iso(new Date())
-  const paused = !!s.program?.pausedSince
-  return { due: !paused && checkinDue(anchor, s.checkinWeekday, today), next: nextCheckinDate(anchor, s.checkinWeekday), last }
+  const resumed = s.program?.resumedAt
+  const next = resumed && (!last || resumed > last.date)
+    ? nextAfterResume(resumed, s.checkinWeekday)
+    : nextCheckinDate(anchor, s.checkinWeekday)
+  return { due: !s.program?.pausedSince && today >= next, next, last }
 }
 
 /** Тексты итога чек-ина, когда этап сменился или идёт перерыв/удержание. */
@@ -194,10 +203,17 @@ function phaseTexts(change: PhaseChange | null, before: Program, after: Program,
 export function completeCheckin(ratings: Ratings, prevPlan: FatPlan): Promise<CheckIn | null> {
   return serial(async () => {
     const s = await getSettings()
+    if (s.program?.pausedSince) return null
     const input = await loadPlanInput(s)
     if (!input || !s.fatPlan) return null
     const today = input.today
-    const prev = (await lastCheckin()) ?? null
+    const last = await lastCheckin()
+    const resumed = s.program?.resumedAt
+    const prev = last && (!resumed || last.date >= resumed) ? last : null
+    if (resumed && !prev) {
+      if (today < nextAfterResume(resumed, s.checkinWeekday)) return null
+      prevPlan = { ...prevPlan, date: resumed }
+    }
     const { start } = checkinPeriod(prev?.date ?? prevPlan.date, today)
     const meals = await mealsBetween(start, addIsoDays(today, -1))
     const byDay = new Map<string, { kcal: number; protein: number }>()
@@ -353,9 +369,19 @@ export function endProgram(): Promise<void> {
 export function setProgramPaused(paused: boolean): Promise<void> {
   return serial(async () => {
     const s = await getSettings()
-    if (!s.program) return
+    if (!s.program || s.program.completedDate || !!s.program.pausedSince === paused) return
     const today = iso(new Date())
-    await saveSettings({ program: paused ? pauseProgram(s.program, today) : resumeProgram(s.program, today) })
+    if (paused) {
+      await saveSettings({ program: pauseProgram(s.program, today) })
+      return
+    }
+    const program = resumeProgram(s.program, today)
+    const input = await loadPlanInput(s)
+    const plan = input && inDeficit(program) ? computePlan({ ...input, prev: null }) : s.fatPlan
+    await saveSettings({
+      program,
+      fatPlan: plan && { ...plan, date: today, nextDate: nextAfterResume(today, s.checkinWeekday) }
+    })
   })
 }
 

@@ -423,26 +423,35 @@ export function parseCheckin(v: unknown): CheckIn | null {
     const c = Number(q.calories)
     return Number.isFinite(c) && c > 0 ? { calories: c, protein: Number(q.protein) || 0, fat: Number(q.fat) || 0, carbs: Number(q.carbs) || 0 } : null
   }
-  const after = pm(o.planAfter)
+  // В Android план сохранён плоскими полями caloriesAfter, proteinAfter и т. д.
+  const flat = (suffix: 'Before' | 'After') => pm({
+    calories: o['calories' + suffix], protein: o['protein' + suffix],
+    fat: o['fat' + suffix], carbs: o['carbs' + suffix]
+  })
+  const after = pm(o.planAfter) ?? flat('After')
+  const signal = o.signal ?? o.muscleSignal
+  const signalText = o.signalText ?? o.signalNote
+  const action = o.action ?? o.nextAction
+  const phaseTitle = o.phaseTitle ?? o.phaseChange
   if (!after) return null
   return {
     date,
-    periodStart: typeof o.periodStart === 'string' ? o.periodStart : addIsoDays(date, -7),
+    periodStart: typeof o.periodStart === 'string' ? o.periodStart : addIsoDays(date, -n('periodDays', 7)),
     periodDays: n('periodDays', 7),
     weight: n('weight'), trendWeight: n('trendWeight', n('weight')),
-    trendChangeKg: opt('trendChangeKg'), ratePerWeek: opt('ratePerWeek'),
+    trendChangeKg: opt('trendChangeKg'), ratePerWeek: opt('ratePerWeek') ?? opt('weeklyRatePercent'),
     fatPercent: opt('fatPercent'), fatChange: opt('fatChange'),
     hunger: rating('hunger'), energy: rating('energy'), sleep: rating('sleep'),
     diaryDays: n('diaryDays'), goodDays: n('goodDays'), avgScore: opt('avgScore'), proteinDays: n('proteinDays'),
     workouts: n('workouts'), workoutGoal: n('workoutGoal', CHECKIN.workoutGoalDefault),
-    signal: o.signal === 'green' || o.signal === 'red' ? o.signal : 'yellow',
-    signalText: typeof o.signalText === 'string' ? o.signalText : '',
+    signal: signal === 'green' || signal === 'red' ? signal : 'yellow',
+    signalText: typeof signalText === 'string' ? signalText : '',
     flatWeeks: n('flatWeeks'),
     redWeeks: n('redWeeks'), decisionRate: opt('decisionRate'), sinceCut: n('sinceCut', 99),
-    planBefore: pm(o.planBefore), planAfter: after,
+    planBefore: pm(o.planBefore) ?? flat('Before'), planAfter: after,
     note: typeof o.note === 'string' ? o.note : '',
-    action: typeof o.action === 'string' ? o.action : '',
-    phaseTitle: typeof o.phaseTitle === 'string' ? o.phaseTitle : null,
+    action: typeof action === 'string' ? action : '',
+    phaseTitle: typeof phaseTitle === 'string' ? phaseTitle : null,
     phaseText: typeof o.phaseText === 'string' ? o.phaseText : null
   }
 }

@@ -35,6 +35,7 @@ export function calcStreak(dates: Set<string>, now: Date): number {
   else {
     check = addDays(check, -1)
     if (!dates.has(iso(check))) return 0
+    streak++
   }
   for (;;) {
     check = addDays(check, -1)
@@ -59,17 +60,16 @@ export function waterNorm(weightKg: number | null, workout: boolean): number {
 
 export interface MacroGoals { protein: number; fat: number; carbs: number }
 
-/** Свои цели из настроек, иначе: белок 1.8 г/кг, жиры 30% ккал, углеводы 40% ккал. */
+/** Свои цели из настроек, иначе: белок 1.8 г/кг, жиры 30% ккал, углеводы из остатка калорий. */
 export function macroGoals(
   proteinGoal: number | null, fatGoal: number | null, carbsGoal: number | null,
   dailyGoal: number, weightKg: number | null
 ): MacroGoals {
   const or = (v: number | null, f: () => number) => (v ? v : f())
-  return {
-    protein: or(proteinGoal, () => (weightKg != null ? Math.round(weightKg * 1.8) : Math.round((dailyGoal * 0.3) / 4))),
-    fat: or(fatGoal, () => Math.round((dailyGoal * 0.3) / 9)),
-    carbs: or(carbsGoal, () => Math.round((dailyGoal * 0.4) / 4))
-  }
+  const protein = or(proteinGoal, () => Math.round(weightKg != null ? weightKg * 1.8 : dailyGoal * 0.3 / 4))
+  const fat = or(fatGoal, () => Math.round(dailyGoal * 0.3 / 9))
+  const carbs = or(carbsGoal, () => Math.max(0, Math.round((dailyGoal - protein * 4 - fat * 9) / 4)))
+  return { protein, fat, carbs }
 }
 
 export interface Insight { id: string; emoji: string; title: string; text: string }
@@ -158,8 +158,7 @@ export function parseIso(s: string): Date {
   const [y, m, d] = s.split('-').map(Number)
   return new Date(y, m - 1, d)
 }
-export function nowTime(): string {
-  const d = new Date()
+export function nowTime(d = new Date()): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 export function mondayOf(d: Date): Date {

@@ -22,8 +22,10 @@ function MealBody({ mealId, onRefine }: { mealId: string; onRefine: (m: Meal) =>
     return !!m && (await favorites()).some((f) => f.name === m.name && Math.abs(f.calories - m.calories) < 0.5)
   }, [mealId], false)
   const [editing, setEditing] = useState(false)
+  const [photo, setPhoto] = useState<string>()
   if (!meal) return <div style={{ height: 200 }} />
 
+  const selectedPhoto = photo && meal.photoIds.includes(photo) ? photo : meal.photoIds[0]
   const hs = healthScoreOf(meal)
   const hc = hs >= 75 ? 'var(--primary)' : hs >= 50 ? 'var(--water-deep)' : hs >= 25 ? 'var(--tertiary)' : 'var(--error)'
 
@@ -31,9 +33,19 @@ function MealBody({ mealId, onRefine }: { mealId: string; onRefine: (m: Meal) =>
 
   return (
     <div className="col gap-16">
-      {meal.photoIds[0] && (
-        <Photo id={meal.photoIds[0]} kind="full" alt={meal.name}
+      {selectedPhoto && (
+        <Photo key={selectedPhoto} id={selectedPhoto} kind="full" alt={meal.name}
           style={{ width: '100%', height: 230, borderRadius: 24, animation: 'rise 420ms var(--ease-emph) both' }} />
+      )}
+      {meal.photoIds.length > 1 && (
+        <div className="row gap-8" style={{ overflowX: 'auto' }}>
+          {meal.photoIds.map((id, index) => (
+            <button key={id} aria-label={'Фото ' + (index + 1)} aria-pressed={id === selectedPhoto} onClick={() => setPhoto(id)}
+              style={{ flexShrink: 0, borderRadius: 16, padding: 2, border: '2px solid ' + (id === selectedPhoto ? 'var(--primary)' : 'transparent') }}>
+              <Photo id={id} style={{ display: 'block', width: 58, height: 58, borderRadius: 12 }} />
+            </button>
+          ))}
+        </div>
       )}
       <div>
         <div className="overline num">{meal.time}</div>

@@ -26,7 +26,7 @@ export interface LbRow {
 
 /** Старые файлы без id (Android до 3.0), не обновлявшиеся столько дней, скрываются. */
 const STALE_LEGACY_DAYS = 14
-const SYNC_DAYS = 7
+const SYNC_DAYS = 35 // MAX_DAYS в leaderboard-worker
 
 const hex = (bytes: Uint8Array) => [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('')
 const random = (n: number) => hex(crypto.getRandomValues(new Uint8Array(n)))
@@ -56,7 +56,14 @@ export async function fetchEntries(): Promise<LbEntry[]> {
 let lastPushed = ''
 
 /** Отправляет свои последние дни. Без ника или прокси — ничего не делает. */
-export async function pushOwn(): Promise<boolean> {
+let pushed = Promise.resolve(false)
+export function pushOwn(): Promise<boolean> {
+  // Читаем дневник только после завершения предыдущей записи.
+  pushed = pushed.then(pushSnapshot, pushSnapshot)
+  return pushed
+}
+
+async function pushSnapshot(): Promise<boolean> {
   if (!LEADERBOARD_API) return false
   const s = await ensurePlayer()
   const nickname = s.nickname.trim()
@@ -83,6 +90,10 @@ export async function pushOwn(): Promise<boolean> {
     }
   }
 
+  // При слиянии сервером цель 0 исключает день, если удалена последняя запись.
+  for (let offset = 1; offset < SYNC_DAYS; offset++) {
+    days[iso(addDays(today, -offset))] ??= { calories: 0, goal: 0 }
+  }
   const payload = JSON.stringify({ secret: s.playerSecret, nickname, days, avatar: s.avatar || '' })
   if (payload === lastPushed) return true
   const r = await fetch(`${LEADERBOARD_API}/entries/${s.playerId}`, {

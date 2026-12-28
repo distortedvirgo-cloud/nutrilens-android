@@ -251,7 +251,7 @@ export function parseRecipe(text: string): RecipeDraft {
   const protein = num(n.protein) ?? 0, fat = num(n.fat) ?? 0, carbs = num(n.carbs) ?? 0
   // Калорийность сверяем с ингредиентами: сумма ингредиентов надёжнее итоговой цифры.
   const fromItems = ingredients.reduce((a, i) => a + (i.calories ?? 0), 0) / servings
-  if (fromItems > 0 && (calories <= 0 || Math.abs(fromItems - calories) > Math.max(60, calories * 0.25))) calories = fromItems
+  if (ingredients.every(i => i.calories != null) && fromItems > 0 && (calories <= 0 || Math.abs(fromItems - calories) > Math.max(60, calories * 0.25))) calories = fromItems
   if (calories <= 0) calories = protein * 4 + fat * 9 + carbs * 4
   const category = CATEGORIES.includes(j.category as RecipeCategory) ? (j.category as RecipeCategory) : 'lunch'
   const difficulty = (['easy', 'medium', 'hard'] as const).find((d) => d === j.difficulty) ?? 'medium'

@@ -198,8 +198,13 @@ export function finalize(raw: Record<string, unknown>): AnalysisResult {
     if (protein <= 0) protein = sum.p
     if (fat <= 0) fat = sum.f
     if (carbs <= 0) carbs = sum.k
-    if (Math.abs(sum.c - calories) > Math.max(30, calories * 0.1)) {
-      calories = sum.c; protein = sum.p; fat = sum.f; carbs = sum.k
+    if (items.every(i => i.calories > 0) && Math.abs(sum.c - calories) > Math.max(30, calories * 0.1)) {
+      calories = sum.c
+      if (sum.p + sum.f + sum.k > 0) {
+        protein = sum.p
+        fat = sum.f
+        carbs = sum.k
+      }
     }
   }
   if (calories <= 0) calories = atwater(protein, fat, carbs)

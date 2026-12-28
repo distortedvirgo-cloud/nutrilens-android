@@ -6,7 +6,14 @@ import { finalize, stripFence, type AnalysisResult } from './gemini'
 
 export const NANO_SENIOR = 'google/gemini-3.8-flash'
 export const NANO_JUNIOR = 'openai/gpt-6-luna'
+export const NANO_BACKUP = 'openai/gpt-6.1-terra'
 const SENIOR_THRESHOLD = 7
+
+class NanoRequestError extends Error {}
+
+function errorFields(text: string): { type?: string; param?: string; message?: string } {
+  try { return JSON.parse(text)?.error || {} } catch { return {} }
+}
 
 /** images — base64 JPEG; videos — https-URL (YouTube через прямой Gemini-маршрут) или data:video/*;base64. */
 export interface Msg { role: 'system' | 'user' | 'assistant'; text: string; images?: string[]; videos?: string[] }
@@ -33,23 +40,40 @@ export async function complete(opts: {
       ]
     }
   })
-  // Видео и flex-очередь NanoGPT могут думать долго — 3 минуты, затем понятная ошибка.
-  const resp = await fetchText(`${base(opts.endpoint)}/api/v1/chat/completions`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${opts.apiKey.trim()}` },
-    body: JSON.stringify({
-      model: opts.model,
-      ...(opts.serviceTier === null ? {} : { service_tier: opts.serviceTier ?? 'flex' }),
-      ...(opts.reasoningEffort ? { reasoning_effort: opts.reasoningEffort } : {}),
-      messages: msgs
-    }),
-    signal: opts.signal
-  }, opts.timeoutMs ?? 180_000, 'NanoGPT')
+  const video = opts.messages.some(m => m.videos?.length)
+  const tier = opts.serviceTier === undefined
+    ? (opts.model === NANO_SENIOR || video ? null : 'flex')
+    : opts.serviceTier
+  const send = (model: string, serviceTier: string | null) =>
+    fetchText(`${base(opts.endpoint)}/api/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${opts.apiKey.trim()}` },
+      body: JSON.stringify({
+        model,
+        ...(serviceTier ? { service_tier: serviceTier } : {}),
+        ...(opts.reasoningEffort ? { reasoning_effort: opts.reasoningEffort } : {}),
+        messages: msgs
+      }),
+      signal: opts.signal
+    }, opts.timeoutMs ?? 180_000, 'NanoGPT')
+  let resp = await send(opts.model, tier)
+  if (tier === 'flex' && resp.status === 400) {
+    const err = errorFields(resp.text)
+    if (err.type === 'invalid_request_error' && /service_tier/i.test(err.message ?? '') && /flex/i.test(err.message ?? '')) {
+      resp = await send(opts.model, null)
+    }
+  }
+  if (resp.status === 503 && opts.model === NANO_SENIOR && !video) {
+    const err = errorFields(resp.text)
+    if (err.type === 'service_unavailable' && err.param === 'model') {
+      resp = await send(NANO_BACKUP, null)
+    }
+  }
   const raw = resp.text
   if (!resp.ok) {
-    if (resp.status === 401 || resp.status === 403) throw new Error('Ключ NanoGPT не подходит — проверь его в Профиле → Нейросеть')
-    if (resp.status === 402 || /balance|insufficient|credit/i.test(raw)) throw new Error('На балансе NanoGPT закончились средства — пополни на nano-gpt.com')
-    if (resp.status === 429) throw new Error('NanoGPT: слишком много запросов — подожди минуту')
+    if (resp.status === 401 || resp.status === 403) throw new NanoRequestError('Ключ NanoGPT не подходит — проверь его в Профиле → Нейросеть')
+    if (resp.status === 402 || /balance|insufficient|credit/i.test(raw)) throw new NanoRequestError('На балансе NanoGPT закончились средства — пополни на nano-gpt.com')
+    if (resp.status === 429) throw new NanoRequestError('NanoGPT: слишком много запросов — подожди минуту')
     const code = /"code"\s*:\s*"([a-z_]+)"/.exec(raw)?.[1]
     if (code && /video|youtube/.test(code)) throw new Error(`video:${code}`)
     throw new Error(`NanoGPT ${resp.status}: ${raw.slice(0, 200)}`)
@@ -60,16 +84,17 @@ export async function complete(opts: {
 }
 
 /** Младшая модель одним дешёвым вызовом оценивает сложность блюда 1–10. */
-async function complexity(o: { apiKey: string; endpoint: string; images: string[]; note: string }): Promise<number | null> {
+async function complexity(o: { apiKey: string; endpoint: string; images: string[]; note: string; signal?: AbortSignal }): Promise<number | null> {
   try {
     const prompt = 'Ты маршрутизатор, а не калькулятор. Посмотри на фото приёма пищи и оцени одно: насколько сложно точно рассчитать его калории и БЖУ. ' +
       '1 — просто (одно-два очевидных продукта), 10 — очень сложно (много компонентов, составные блюда, соусы, неизвестные рецепты, упаковки без состава). ' +
       'Калории и БЖУ НЕ считай, продуктов не перечисляй. Верни ровно такой JSON: {"complexity": <целое 1-10>}' +
       (o.note ? `\n\nЗаметка пользователя: ${o.note}` : '')
-    const t = await complete({ apiKey: o.apiKey, endpoint: o.endpoint, model: NANO_JUNIOR, jsonMode: true, timeoutMs: 40_000, messages: [{ role: 'user', text: prompt, images: o.images }] })
+    const t = await complete({ apiKey: o.apiKey, endpoint: o.endpoint, model: NANO_JUNIOR, jsonMode: true, timeoutMs: 40_000, signal: o.signal, messages: [{ role: 'user', text: prompt, images: o.images }] })
     const n = Number(JSON.parse(t).complexity)
     return Number.isFinite(n) ? Math.min(10, Math.max(1, Math.round(n))) : null
-  } catch {
+  } catch (e) {
+    if (e instanceof NanoRequestError || o.signal?.aborted) throw e
     return null
   }
 }
@@ -95,14 +120,14 @@ export async function analyzeMealNano(opts: {
   const prompt = buildMealAnalysisPrompt(opts.userContext, opts.note, opts.recentMealsContext, opts.images.length, opts.currentResultContext ?? '')
   const o = { apiKey: opts.apiKey, endpoint: opts.endpoint, images: opts.images, prompt, signal: opts.signal }
   // Без фото оценивать сложность «на глаз» нечего — сразу младшая модель, без лишнего запроса.
-  const score = opts.images.length ? await complexity({ apiKey: opts.apiKey, endpoint: opts.endpoint, images: opts.images, note: opts.note }) : 1
+  const score = opts.images.length ? await complexity({ apiKey: opts.apiKey, endpoint: opts.endpoint, images: opts.images, note: opts.note, signal: opts.signal }) : 1
   if (score != null && score >= SENIOR_THRESHOLD) return analyzeWith(NANO_SENIOR, o)
   try {
     const junior = await analyzeWith(NANO_JUNIOR, o)
     return usable(junior) || junior.aiThoughts ? junior : analyzeWith(NANO_SENIOR, o)
   } catch (e) {
     // Ключ/баланс не починить сменой модели — показываем причину сразу.
-    if (/Ключ|баланс|интернет/.test((e as Error).message)) throw e
+    if (e instanceof NanoRequestError || opts.signal?.aborted || /интернет/.test((e as Error).message)) throw e
     return analyzeWith(NANO_SENIOR, o)
   }
 }
@@ -117,7 +142,7 @@ export async function chatNano(opts: {
   ]
   const run = (model: string) => complete({ apiKey: opts.apiKey, endpoint: opts.endpoint, model, messages, jsonMode: false, signal: opts.signal })
   try { return await run(NANO_JUNIOR) } catch (e) {
-    if (/Ключ|баланс|интернет/.test((e as Error).message)) throw e
+    if (e instanceof NanoRequestError || opts.signal?.aborted || /интернет/.test((e as Error).message)) throw e
     return run(NANO_SENIOR)
   }
 }

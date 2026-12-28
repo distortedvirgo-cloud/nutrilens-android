@@ -69,6 +69,8 @@ export interface Program {
   currentPhase: number
   /** Пауза: с какой даты; null — программа идёт. */
   pausedSince: string | null
+  /** Первый день после паузы. Не включаем дни паузы в следующий чек-ин. */
+  resumedAt?: string
   /** Удержание отработано — программа завершена (дата). */
   completedDate: string | null
   /** После завершения выбрал «Остаться на удержании». */
@@ -389,7 +391,7 @@ export function resumeProgram(p: Program, today: string): Program {
   const ph = p.phases[i]
   const from = ph.startDate && p.pausedSince < ph.startDate ? ph.startDate : p.pausedSince
   const add = Math.max(0, daysBetween(from, today))
-  return { ...p, pausedSince: null, phases: p.phases.map((x, k) => (k === i ? { ...x, pausedDays: x.pausedDays + add } : x)) }
+  return { ...p, pausedSince: null, resumedAt: today, phases: p.phases.map((x, k) => (k === i ? { ...x, pausedDays: x.pausedDays + add } : x)) }
 }
 
 // ---------- Тексты ----------
@@ -511,20 +513,27 @@ function parsePhase(v: unknown): Phase | null {
 }
 
 /** Бэкап и старые записи: проверяем форму; мусор — null (программа создастся заново из данных). */
-export function parseProgram(v: unknown): Program | null {
+export function parseProgram(v: unknown, female = false, lastCheckInDate?: unknown): Program | null {
+  if (typeof v === 'string') {
+    try { v = JSON.parse(v) } catch { return null }
+  }
   if (!v || typeof v !== 'object') return null
   const o = v as Record<string, unknown>
   const phases = Array.isArray(o.phases) ? o.phases.map(parsePhase).filter((x): x is Phase => x != null) : []
   const startFat = optNum(o.startFat), startWeight = optNum(o.startWeight), target = optNum(o.target)
   if (!isDate(o.startDate) || !phases.length || startFat == null || startWeight == null || target == null) return null
-  const cp = Math.round(optNum(o.currentPhase) ?? 0)
+  const cp = clamp(Math.round(optNum(o.currentPhase ?? o.current) ?? 0), 0, phases.length - 1)
+  if (o.pausedDays != null) phases[cp].pausedDays = Math.max(0, optNum(o.pausedDays) ?? 0)
   const n = o.notice as Record<string, unknown> | null | undefined
   return {
-    startDate: o.startDate, startFat, startWeight, target, female: !!o.female,
-    phases, currentPhase: clamp(cp, 0, phases.length - 1),
+    startDate: o.startDate, startFat, startWeight, target, female: o.female == null ? female : !!o.female,
+    phases, currentPhase: cp,
     pausedSince: isDate(o.pausedSince) ? o.pausedSince : null,
-    completedDate: isDate(o.completedDate) ? o.completedDate : null,
-    stayMaintenance: !!o.stayMaintenance,
+    // Android сохраняет день продолжения вместо даты предыдущего чек-ина.
+    resumedAt: isDate(o.resumedAt) ? o.resumedAt
+      : phases[cp].pausedDays > 0 && isDate(lastCheckInDate) ? lastCheckInDate : undefined,
+    completedDate: isDate(o.completedDate) ? o.completedDate : o.completed ? (phases[cp].endedDate ?? o.startDate) : null,
+    stayMaintenance: !!(o.stayMaintenance ?? o.stayOnMaintenance),
     notice: n && typeof n.title === 'string' ? { title: n.title, text: typeof n.text === 'string' ? n.text : '' } : null
   }
 }

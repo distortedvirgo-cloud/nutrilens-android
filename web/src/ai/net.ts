@@ -4,6 +4,7 @@
 export async function fetchText(url: string, init: RequestInit, timeoutMs: number, who: string): Promise<{ status: number; ok: boolean; text: string }> {
   const ctrl = new AbortController()
   const outer = init.signal
+  if (outer?.aborted) throw new Error('Отменено')
   const onOuter = () => ctrl.abort()
   outer?.addEventListener('abort', onOuter)
   let timedOut = false

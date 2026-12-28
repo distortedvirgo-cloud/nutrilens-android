@@ -2,7 +2,7 @@
 // листы добавления и деталей, чат, онбординг для iPhone.
 import { lazy, Suspense, useEffect, useState } from 'react'
 import { type Meal, type Settings, getSettings, onDataChanged } from './data/db'
-import { runQueue } from './data/actions'
+import { backupIfDue, runQueue } from './data/actions'
 import { fatGoalOn } from './data/body'
 import { ensureFatPlan } from './data/plan'
 import { inDeficit } from './data/program'
@@ -48,6 +48,21 @@ function Shell() {
   const [recipeId, setRecipeId] = useState<string | null>(null)
   const [overlay, setOverlay] = useState<Overlay>(null)
   const toast = useToast()
+
+  useEffect(() => {
+    const check = () => {
+      if (document.visibilityState === 'visible') {
+        backupIfDue().catch(() => toast('Не удалось создать автокопию. Проверь свободное место в браузере.'))
+      }
+    }
+    check()
+    const timer = setInterval(check, 60 * 60 * 1000)
+    document.addEventListener('visibilitychange', check)
+    return () => {
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', check)
+    }
+  }, [])
 
   // Очередь ИИ: при запуске, возврате в приложение и появлении сети.
   useEffect(() => {

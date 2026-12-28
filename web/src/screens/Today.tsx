@@ -15,7 +15,7 @@ import { retryJob, runQueue } from '../data/actions'
 import { effectiveGoals, fatGoalOn } from '../data/body'
 import { type FatPlan, daysBetween } from '../data/fatplan'
 import { checkinWhen } from '../data/checkin'
-import { checkinStatus, dayGrades, type CheckinStatus } from '../data/plan'
+import { checkinStatus, dayGrades, setProgramPaused, type CheckinStatus } from '../data/plan'
 import { type DayGrade, type DayScore, SCORE, fmtInt, gradeDay, scoreDay } from '../data/dayscore'
 import { plural } from '../data/body'
 import { MeasureSheet } from './Body'
@@ -25,7 +25,7 @@ import { dismissNudge, loadNudge } from '../data/coachNudge'
 import { type Program, currentPhase, inDeficit, phaseBadge, phaseLine } from '../data/program'
 import { Bar, Badge, Photo, Ring, Sheet, useCountUp, useData, useSheetClose, useToast } from '../ui/kit'
 import {
-  IcCamera, IcCheck, IcChevronR, IcDumbbell, IcHeart, IcInfo, IcKey, IcMoon, IcPause, IcTarget, IcSteps, IcDrop, IcFire, IcPlus, IcRefresh, IcScale, IcSpark, IcStar, IcTrophy, IcAlert, IcClose
+  IcCamera, IcCheck, IcChevronR, IcDumbbell, IcHeart, IcInfo, IcKey, IcMoon, IcPause, IcPlay, IcTarget, IcSteps, IcDrop, IcFire, IcPlus, IcRefresh, IcScale, IcSpark, IcStar, IcTrophy, IcAlert, IcClose
 } from '../ui/icons'
 
 const WEEK = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс']
@@ -160,6 +160,8 @@ export function TodayScreen({ onOpenMeal, onAddPhoto, onOpenCoach, onWeigh, onOp
               <span className="muted"><IcChevronR size={18} /></span>
             </button>
           ))}
+
+        {isToday && program && !program.completedDate && <PauseControl paused={!!program.pausedSince} />}
 
         {grade && score && targets && (
           <DayScoreCard score={score} grade={grade} isToday={isToday} kcal={totals.calories} protein={totals.protein}
@@ -533,6 +535,28 @@ function PlanMini({ plan, deficitPlan, program, today, status, onOpen }: {
       <div className="label num" style={{ paddingLeft: 50 }}>
         Расход ≈ {plan.tdee} ккал ({plan.observed ? 'по твоим данным' : 'по формуле'}) · чек-ин {program?.pausedSince ? 'после паузы' : status?.due ? 'ждёт' : checkinWhen(status?.next ?? plan.nextDate, today)}
       </div>
+    </button>
+  )
+}
+
+function PauseControl({ paused }: { paused: boolean }) {
+  const toast = useToast()
+  const [saving, setSaving] = useState(false)
+  const toggle = async () => {
+    if (saving) return
+    setSaving(true)
+    try {
+      await setProgramPaused(!paused)
+      toast(paused ? 'Сушка продолжается' : 'Сушка на паузе · калории на поддержание веса')
+    } catch {
+      toast('Не удалось изменить программу. Попробуй ещё раз.')
+    } finally {
+      setSaving(false)
+    }
+  }
+  return (
+    <button type="button" className="btn btn-soft full sm" disabled={saving} onClick={toggle}>
+      {paused ? <><IcPlay size={18} />Продолжить сушку</> : <><IcPause size={18} />Поставить сушку на паузу</>}
     </button>
   )
 }

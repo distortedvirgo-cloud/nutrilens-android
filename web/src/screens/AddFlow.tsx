@@ -2,26 +2,45 @@
 // избранное) и лист составления запроса к ИИ.
 import { useEffect, useRef, useState } from 'react'
 import { hasSelectedKey } from '../ai'
-import { type Favorite, type Meal, addWater, favorites, getSettings, putMeal, setWeight, toggleWorkout, uid } from '../data/db'
-import { enqueueAnalysis, runQueue, storePhoto } from '../data/actions'
+import { type Favorite, type Meal, addWater, discardDraftPhotos, favorites, getSettings, putMeal, setWeight, toggleWorkout, uid } from '../data/db'
+import { enqueueAnalysis, runQueue, storeMealPhotos } from '../data/actions'
 import { iso, nowTime } from '../data/insights'
 import { effectiveCalories } from '../data/body'
 import { Badge, Photo, Sheet, useData, useSheetClose, useToast } from '../ui/kit'
 import { IcCamera, IcChevronR, IcClose, IcDrop, IcDumbbell, IcGallery, IcScale, IcSpark, IcText, IcBook } from '../ui/icons'
 
+const MAX_PHOTOS = 6
+
 /** Скрытые input'ы: камера и галерея iOS открываются только из жеста пользователя. */
-export function usePhotoPickers(onPicked: (ids: string[]) => void) {
+function usePhotoPickers(onPicked: (ids: string[]) => void, available = MAX_PHOTOS) {
   const camRef = useRef<HTMLInputElement>(null)
   const galRef = useRef<HTMLInputElement>(null)
+  const pending = useRef(false)
+  const mounted = useRef(true)
+  const [preparing, setPreparing] = useState(false)
   const toast = useToast()
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+
   const handle = async (files: FileList | null) => {
-    if (!files?.length) return
+    if (!files?.length || pending.current) return
+    if (files.length > available) {
+      toast('За один приём можно добавить до 6 фото. Сейчас доступно ' + available)
+      return
+    }
+    pending.current = true
+    setPreparing(true)
     try {
-      const ids: string[] = []
-      for (const f of Array.from(files).slice(0, 6)) ids.push(await storePhoto(f))
-      onPicked(ids)
+      const ids = await storeMealPhotos(Array.from(files))
+      if (mounted.current) onPicked(ids)
+      else await discardDraftPhotos(ids)
     } catch {
-      toast('Не удалось открыть фото')
+      if (mounted.current) toast('Не удалось сохранить фотографии. Повторите выбор.')
+    } finally {
+      pending.current = false
+      if (mounted.current) setPreparing(false)
     }
   }
   const inputs = (
@@ -32,7 +51,7 @@ export function usePhotoPickers(onPicked: (ids: string[]) => void) {
         onChange={(e) => { handle(e.target.files); e.target.value = '' }} />
     </>
   )
-  return { inputs, camera: () => camRef.current?.click(), gallery: () => galRef.current?.click() }
+  return { inputs, preparing, pending, camera: () => camRef.current?.click(), gallery: () => galRef.current?.click() }
 }
 
 export function QuickAddSheet({ onClose, onCompose, onWeigh, onRecipe }: {
@@ -54,7 +73,7 @@ function QuickAddBody({ favs, onCompose, onWeigh, onRecipe }: {
 }) {
   const close = useSheetClose()
   const toast = useToast()
-  const { inputs, camera, gallery } = usePhotoPickers((ids) => { close(); setTimeout(() => onCompose(ids), 220) })
+  const { inputs, camera, gallery, preparing } = usePhotoPickers((ids) => onCompose(ids))
 
   const addFav = async (f: Favorite) => {
     const s = await getSettings()
@@ -72,7 +91,8 @@ function QuickAddBody({ favs, onCompose, onWeigh, onRecipe }: {
     <div className="col gap-16">
       {inputs}
       <div className="h1">Что добавим?</div>
-      <button className="btn-brand pressable row gap-16" onClick={camera}
+      {preparing && <div role="status" className="small">Подготовка фотографий…</div>}
+      <button className="btn-brand pressable row gap-16" disabled={preparing} onClick={camera}
         style={{ borderRadius: 26, padding: 18, textAlign: 'left', boxShadow: 'var(--glow)', background: 'linear-gradient(135deg, var(--brand-from), var(--brand-to))', color: 'var(--on-brand)' }}>
         <span className="badge" style={{ width: 56, height: 56, borderRadius: 18, background: 'rgba(255,255,255,0.18)' }}><IcCamera size={28} /></span>
         <span className="grow col">
@@ -82,7 +102,7 @@ function QuickAddBody({ favs, onCompose, onWeigh, onRecipe }: {
         <IcChevronR />
       </button>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 10 }}>
-        <Tile icon={<IcGallery size={22} />} label="Галерея" tint="var(--protein)" onClick={gallery} />
+        <Tile icon={<IcGallery size={22} />} label="Галерея" tint="var(--protein)" disabled={preparing} onClick={gallery} />
         <Tile icon={<IcText size={22} />} label="Текстом" tint="var(--carbs)" onClick={() => { close(); setTimeout(() => onCompose([], true), 220) }} />
         <Tile icon={<IcDrop size={22} />} label="+250 мл" tint="var(--water-deep)" onClick={async () => {
           const ml = await addWater(iso(new Date()), 250)
@@ -114,8 +134,8 @@ function QuickAddBody({ favs, onCompose, onWeigh, onRecipe }: {
   )
 }
 
-const Tile = ({ icon, label, tint, onClick }: { icon: React.ReactNode; label: string; tint: string; onClick: () => void }) => (
-  <button className="pressable col" onClick={onClick}
+const Tile = ({ icon, label, tint, onClick, disabled }: { icon: React.ReactNode; label: string; tint: string; onClick: () => void; disabled?: boolean }) => (
+  <button className="pressable col" disabled={disabled} onClick={onClick}
     style={{ alignItems: 'center', gap: 8, padding: '14px 6px', borderRadius: 22, background: 'var(--surface-high)', border: '1px solid var(--hairline)' }}>
     <Badge tint={tint} size={42}>{icon}</Badge>
     <span style={{ fontSize: 13.5, fontWeight: 700 }}>{label}</span>
@@ -142,18 +162,56 @@ function ComposeBody({ initialPhotos, focusText, refineMeal, onSent, onSetupAi }
   const [note, setNote] = useState('')
   const [hasKey, setHasKey] = useState(true)
   const textRef = useRef<HTMLTextAreaElement>(null)
-  const { inputs, camera, gallery } = usePhotoPickers((ids) => setPhotos((p) => [...p, ...ids].slice(0, 6)))
+  const mounted = useRef(true)
+  const draft = useRef(initialPhotos)
+  const submitting = useRef(false)
+  const [sending, setSending] = useState(false)
+  const { inputs, camera, gallery, preparing, pending } = usePhotoPickers((ids) => {
+    draft.current = [...draft.current, ...ids]
+    setPhotos(draft.current)
+  }, MAX_PHOTOS - photos.length)
+  const busy = preparing || sending
+  const remove = (id: string) => {
+    if (pending.current || submitting.current) return
+    draft.current = draft.current.filter((photo) => photo !== id)
+    setPhotos(draft.current)
+    void discardDraftPhotos([id]).catch(() => toast('Не удалось очистить временное фото'))
+  }
+
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      // StrictMode повторно подключает эффекты в том же такте.
+      queueMicrotask(() => {
+        if (!mounted.current && !submitting.current) void discardDraftPhotos(draft.current).catch(() => {})
+      })
+    }
+  }, [])
 
   useEffect(() => { getSettings().then((s) => setHasKey(hasSelectedKey(s))) }, [])
   useEffect(() => {
     if (focusText || refineMeal) setTimeout(() => textRef.current?.focus(), 350)
   }, [focusText, refineMeal])
 
-  const canSend = hasKey && (refineMeal ? note.trim().length > 0 : photos.length > 0 || note.trim().length > 0)
+  const canSend = !busy && hasKey && (refineMeal ? note.trim().length > 0 : photos.length > 0 || note.trim().length > 0)
   const send = async () => {
-    await enqueueAnalysis(note.trim(), refineMeal ? [] : photos, refineMeal?.id)
-    close()
-    onSent()
+    if (!canSend || submitting.current || pending.current) return
+    submitting.current = true
+    setSending(true)
+    try {
+      await enqueueAnalysis(note.trim(), refineMeal ? [] : draft.current, refineMeal?.id)
+    } catch {
+      submitting.current = false
+      setSending(false)
+      if (!mounted.current) void discardDraftPhotos(draft.current).catch(() => {})
+      toast('Не удалось добавить анализ в очередь. Проверьте свободное место и повторите.')
+      return
+    }
+    if (mounted.current) {
+      close()
+      onSent()
+    }
     toast(refineMeal ? 'Уточнение отправлено — пересчитываю' : 'Анализ запущен — результат появится в дневнике')
     runQueue()
   }
@@ -169,26 +227,30 @@ function ComposeBody({ initialPhotos, focusText, refineMeal, onSent, onSetupAi }
           {photos.map((id) => (
             <div key={id} style={{ position: 'relative', flexShrink: 0, animation: 'rise 360ms var(--ease-emph) both' }}>
               <Photo id={id} style={{ width: 96, height: 96, borderRadius: 20 }} />
-              <button aria-label="Убрать фото" onClick={() => setPhotos((p) => p.filter((x) => x !== id))}
+              <button aria-label="Убрать фото" disabled={busy} onClick={() => remove(id)}
                 style={{ position: 'absolute', top: 4, right: 4, width: 28, height: 28, borderRadius: 14, background: 'rgba(0,0,0,0.55)', color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                 <IcClose size={15} />
               </button>
             </div>
           ))}
-          <button className="pressable col" onClick={camera} aria-label="Сфотографировать"
+          <button className="pressable col" disabled={busy || photos.length >= MAX_PHOTOS} onClick={camera} aria-label="Сфотографировать"
             style={{ width: 96, height: 96, flexShrink: 0, borderRadius: 20, border: '1.5px dashed color-mix(in srgb, var(--text-3) 50%, transparent)', alignItems: 'center', justifyContent: 'center', gap: 4, color: 'var(--primary)' }}>
             <IcCamera size={24} /><span style={{ fontSize: 12, fontWeight: 700 }}>Камера</span>
           </button>
-          <button className="pressable col" onClick={gallery} aria-label="Из галереи"
+          <button className="pressable col" disabled={busy || photos.length >= MAX_PHOTOS} onClick={gallery} aria-label="Из галереи"
             style={{ width: 96, height: 96, flexShrink: 0, borderRadius: 20, border: '1.5px dashed color-mix(in srgb, var(--text-3) 50%, transparent)', alignItems: 'center', justifyContent: 'center', gap: 4, color: 'var(--protein)' }}>
             <IcGallery size={24} /><span style={{ fontSize: 12, fontWeight: 700 }}>Галерея</span>
           </button>
         </div>
       )}
 
+      {!refineMeal && <div className="small" role="status">
+        {preparing ? 'Подготовка фотографий…' : 'Один приём пищи · фото ' + photos.length + ' из ' + MAX_PHOTOS}
+      </div>}
+
       <div>
         <label className="field-label" htmlFor="note">{refineMeal ? 'Что исправить' : 'Описание (необязательно)'}</label>
-        <textarea id="note" ref={textRef} className="field" value={note} onChange={(e) => setNote(e.target.value)}
+        <textarea id="note" disabled={sending} ref={textRef} className="field" value={note} onChange={(e) => setNote(e.target.value)}
           placeholder={refineMeal ? 'Например: вес не 170 г, а 125 г' : 'Например: борщ со сметаной, порция ~300 г'} />
       </div>
 

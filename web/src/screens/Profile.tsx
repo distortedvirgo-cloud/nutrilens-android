@@ -1,7 +1,7 @@
 // «Профиль»: кто я и цели + настройки по разделам (каждый — свой лист).
 import { useEffect, useRef, useState } from 'react'
 import { type Settings, getSettings, latestMeasurement, latestWeight, saveSettings } from '../data/db'
-import { exportBackup, importBackup } from '../data/actions'
+import { backupIfDue, exportBackup, importBackup, localBackupDates, restoreLocalBackup } from '../data/actions'
 import { effectiveGoals, fatGoalOn, fmt1, livePlan } from '../data/body'
 import { FatGoalForm, MeasureSheet } from './Body'
 import { setProgramPaused } from '../data/plan'
@@ -321,15 +321,48 @@ function DataForm() {
   const toast = useToast()
   const fileRef = useRef<HTMLInputElement>(null)
   const [busy, setBusy] = useState(false)
+  const copies = useData(localBackupDates, [], [] as number[])
+  const settings = useData(getSettings, [], null)
+  const restore = async (read: () => Promise<number>) => {
+    if (busy || !window.confirm('Заменить текущий дневник данными из копии?')) return
+    setBusy(true)
+    try {
+      const n = await read()
+      toast(`Восстановлено записей еды: ${n}`)
+    } catch (err) {
+      toast((err as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
   return (
     <div className="col gap-14">
       <div className="h1">Экспорт и импорт</div>
+      <label className="row gap-10">
+        <input type="checkbox" checked={settings?.autoBackups !== false} disabled={busy || !settings}
+          onChange={async event => {
+            const enabled = event.target.checked
+            try {
+              await saveSettings({ autoBackups: enabled })
+              if (enabled) await backupIfDue()
+            } catch { toast('Не удалось сохранить копию. Проверь свободное место.') }
+          }} />
+        Автокопия каждые 3 дня
+      </label>
+      <div className="small">
+        Копия создаётся при открытом приложении. Последние три хранятся в этом браузере и исчезнут при очистке данных сайта.
+      </div>
+      {copies.map(time => <button key={time} className="btn btn-soft full" disabled={busy}
+        onClick={() => restore(() => restoreLocalBackup(time))}>
+        Восстановить · {new Date(time).toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' })}
+      </button>)}
       <div className="small" style={{ fontSize: 14 }}>
-        Формат совместим с Android-версией: экспортируй дневник на Android (Профиль → Экспорт и импорт) и импортируй
-        файл сюда — и наоборот. Импорт заменяет данные на этом телефоне.
+        Для переноса между Android и вебом выбери JSON. Файл содержит дневник без фото и ключей.
+        Импорт заменит записи на этом устройстве. После переноса на другое устройство введи ключ в профиле.
       </div>
       <button className="btn btn-soft full" onClick={async () => {
-        const blob = await exportBackup()
+        const blob = await exportBackup().catch(() => null)
+        if (!blob) { toast('Не удалось экспортировать дневник'); return }
         const name = `nutrilens-${new Date().toISOString().slice(0, 10)}.json`
         const file = new File([blob], name, { type: 'application/json' })
         if (navigator.canShare?.({ files: [file] })) {
@@ -345,16 +378,7 @@ function DataForm() {
       <input ref={fileRef} type="file" accept="application/json,.json" hidden onChange={async (e) => {
         const f = e.target.files?.[0]
         e.target.value = ''
-        if (!f) return
-        setBusy(true)
-        try {
-          const n = await importBackup(f)
-          toast(`Импортировано записей: ${n}`)
-        } catch (err) {
-          toast((err as Error).message)
-        } finally {
-          setBusy(false)
-        }
+        if (f) await restore(() => importBackup(f))
       }} />
       <button className="btn btn-soft full" disabled={busy} onClick={() => fileRef.current?.click()}>
         {busy ? <span className="spinner" /> : <><IcUpload size={19} />Импортировать файл</>}

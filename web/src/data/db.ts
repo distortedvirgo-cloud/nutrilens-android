@@ -39,6 +39,7 @@ export interface Meal {
 }
 
 export interface Settings {
+  autoBackups?: boolean
   id: 1
   /** Ключ Gemini (бесплатный, Google AI Studio). */
   apiKey: string
@@ -286,8 +287,10 @@ export async function getSettings(): Promise<Settings> {
 }
 
 export async function saveSettings(patch: Partial<Settings>): Promise<Settings> {
-  const next = { ...(await getSettings()), ...patch, id: 1 as const }
-  await (await db()).put('settings', next)
+  const tx = (await db()).transaction('settings', 'readwrite')
+  const next = { ...DEFAULT_SETTINGS, ...await tx.store.get(1), ...patch, id: 1 as const }
+  await tx.store.put(next)
+  await tx.done
   notifyChanged()
   return next
 }
@@ -548,4 +551,12 @@ export async function deleteRecipe(id: string): Promise<Recipe | undefined> {
   await d.delete('recipes', id)
   notifyChanged()
   return r
+}
+
+
+/** Только новые файлы формы, для которых ещё не запущена отправка задания. */
+export async function discardDraftPhotos(ids: string[]): Promise<void> {
+  if (!ids.length) return
+  const tx = (await db()).transaction('photos', 'readwrite')
+  await Promise.all([...ids.map((id) => tx.store.delete(id)), tx.done])
 }
