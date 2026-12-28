@@ -2,6 +2,11 @@ package com.nutrilens.app.data
 
 import android.content.Context
 import android.net.Uri
+import android.util.AtomicFile
+import androidx.room.withTransaction
+import com.nutrilens.app.training.StrengthAnalyzer
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import com.nutrilens.app.training.WorkoutCsv
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -25,6 +30,7 @@ object TrainingStore {
 
     private fun file(context: Context): File = File(File(context.filesDir, DIR).apply { mkdirs() }, FILE)
 
+    private val importMutex = Mutex()
     @Volatile private var cache: Pair<Long, List<WorkoutCsv.SetRow>>? = null
 
     /** Дата последней загрузки; null — тренировки ещё не загружали. */
@@ -46,15 +52,31 @@ object TrainingStore {
     suspend fun importText(context: Context, text: String): ImportResult = withContext(Dispatchers.IO) {
         val parsed = WorkoutCsv.parse(text)
         if (parsed.rows.isEmpty()) throw WorkoutCsv.FormatException("В файле нет ни одного подхода")
-        val f = file(context)
-        f.writeText(text)
-        cache = f.lastModified() to parsed.rows
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString(KEY_IMPORTED, LocalDate.now().toString())
-            .apply()
-        val dao = NutriLensDatabase.getInstance(context).workoutDao()
-        val dates = parsed.workoutDates
-        for (d in dates) dao.upsert(WorkoutEntity(d.toString(), true))
+        val dates = StrengthAnalyzer.strengthDates(parsed.rows)
+        importMutex.withLock {
+            val f = file(context)
+            val snapshot = AtomicFile(f)
+            val output = snapshot.startWrite()
+            try {
+                output.write(text.toByteArray(Charsets.UTF_8))
+                val db = NutriLensDatabase.getInstance(context)
+                db.withTransaction {
+                    val dao = db.workoutDao()
+                    dao.deleteImported()
+                    for (date in dates) {
+                        dao.insertIfAbsent(WorkoutEntity(date.toString(), true, fromTrainingImport = true))
+                    }
+                }
+                snapshot.finishWrite(output)
+            } catch (e: Throwable) {
+                snapshot.failWrite(output)
+                throw e
+            }
+            cache = f.lastModified() to parsed.rows
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY_IMPORTED, LocalDate.now().toString())
+                .apply()
+        }
         DataEvents.notifyChanged()
         ImportResult(dates.size, parsed.rows.size, dates.firstOrNull(), dates.lastOrNull())
     }
@@ -73,11 +95,12 @@ object TrainingStore {
     /** «12 тренировок с 3 июня по 15 сентября» — для сообщения после загрузки. */
     fun describe(r: ImportResult): String {
         val n = r.workouts
+        if (n == 0) return "Файл загружен. Силовых тренировок в нём нет."
         val word = when {
-            n % 100 in 11..14 -> "тренировок"
-            n % 10 == 1 -> "тренировка"
-            n % 10 in 2..4 -> "тренировки"
-            else -> "тренировок"
+            n % 100 in 11..14 -> "силовых тренировок"
+            n % 10 == 1 -> "силовая тренировка"
+            n % 10 in 2..4 -> "силовые тренировки"
+            else -> "силовых тренировок"
         }
         val fmt = java.time.format.DateTimeFormatter.ofPattern("d MMMM", java.util.Locale("ru", "RU"))
         val range = if (r.first != null && r.last != null) " с ${r.first.format(fmt)} по ${r.last.format(fmt)}" else ""

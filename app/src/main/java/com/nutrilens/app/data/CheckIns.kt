@@ -119,4 +119,4 @@ fun SettingsEntity.isCheckInDue(today: LocalDate = LocalDate.now()): Boolean =
 
 /** Ближайший чек-ин; null — режим выключен. */
 fun SettingsEntity.nextCheckInDate(today: LocalDate = LocalDate.now()): LocalDate? =
-    if (targetFatPercent == null) null else CheckInPlanner.nextDate(today, checkInWeekday, checkInReference)
+    if (!checkInsActive) null else CheckInPlanner.nextDate(today, checkInWeekday, checkInReference)

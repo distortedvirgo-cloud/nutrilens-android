@@ -594,18 +594,17 @@ object GeminiTools {
             ?.optString("responseMimeType") == "application/json"
         // У текстовых инструментов роутера сложности нет: младшая модель,
         // при пустом ответе или сбое — откат на старшую.
-        return try {
-            val fast = NanoGptApi.complete(
+        val fast = try {
+            NanoGptApi.complete(
                 settings.nanoApiKey, settings.nanoApiEndpoint, NANO_MODEL_JUNIOR, system, messages, jsonMode
             )
-            if (fast.isNotBlank()) fast else NanoGptApi.complete(
-                settings.nanoApiKey, settings.nanoApiEndpoint, NANO_MODEL_SENIOR, system, messages, jsonMode
-            )
         } catch (e: Exception) {
-            NanoGptApi.complete(
-                settings.nanoApiKey, settings.nanoApiEndpoint, NANO_MODEL_SENIOR, system, messages, jsonMode
-            )
+            e.checkNanoFallback()
+            null
         }
+        return fast?.takeIf { it.isNotBlank() } ?: NanoGptApi.complete(
+            settings.nanoApiKey, settings.nanoApiEndpoint, NANO_MODEL_SENIOR, system, messages, jsonMode
+        )
     }
 
     /** Достаёт текст из candidates[0].content.parts[].text. Пусто — ошибка «Пустой ответ модели». */

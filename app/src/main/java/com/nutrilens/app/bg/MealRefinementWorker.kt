@@ -3,7 +3,9 @@ package com.nutrilens.app.bg
 import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
-import androidx.work.workDataOf
+import androidx.room.withTransaction
+import com.nutrilens.app.ai.requireMeal
+import kotlinx.coroutines.CancellationException
 import com.nutrilens.app.ai.ImagePrep
 import com.nutrilens.app.ai.analyzeMealCascade
 import com.nutrilens.app.ai.buildRecentMealsContext
@@ -12,7 +14,6 @@ import com.nutrilens.app.data.NutriLensDatabase
 import com.nutrilens.app.data.SettingsRepository
 import com.nutrilens.app.notifications.NotificationHelper
 import java.io.File
-import java.time.LocalDate
 import java.util.UUID
 import kotlin.math.roundToInt
 
@@ -32,6 +33,8 @@ class MealRefinementWorker(
         val db = NutriLensDatabase.getInstance(applicationContext)
         val dao = db.refinementJobDao()
         val job = dao.byId(jobId) ?: return Result.failure()
+        if (job.status == "DONE") return Result.success()
+        if (job.status == "FAILED") return Result.failure()
 
         NotificationHelper.post(
             applicationContext,
@@ -70,7 +73,6 @@ class MealRefinementWorker(
                 }
             }
 
-            val today = LocalDate.now().toString()
             val recent = buildRecentMealsContext(
                 db.mealDao().recentMeals(MealAnalysisWorker.RECENT_MEALS_LIMIT).asReversed()
             )
@@ -78,43 +80,50 @@ class MealRefinementWorker(
                 settings, images, job.correction, recent, currentResultContext
             )
 
-            db.mealDao().updateMeal(
-                meal.copy(
-                    name = result.name.ifBlank { meal.name },
-                    calories = result.calories,
-                    protein = result.protein,
-                    fat = result.fat,
-                    carbs = result.carbs,
-                    aiThoughts = result.aiThoughts,
-                    reasoning = result.reasoning,
-                    confidenceScore = result.confidenceScore,
-                    healthScore = result.healthScore?.toInt(),
-                    healthNote = result.healthNote
-                )
-            )
-            db.mealDao().deleteItemsByMeal(meal.id)
-            db.mealDao().insertItems(
-                result.items.map { item ->
-                    MealItemEntity(
-                        id = UUID.randomUUID().toString(),
-                        mealId = meal.id,
-                        name = item.name,
-                        weightG = item.weightG,
-                        portionBasis = item.portionBasis,
-                        calorieDensity = item.calorieDensity,
-                        calories = item.calories,
-                        protein = item.protein,
-                        fat = item.fat,
-                        carbs = item.carbs,
-                        breakdown = item.breakdown
-                    )
+            result.requireMeal()
+            db.withTransaction {
+                check(dao.byId(jobId)?.status == "RUNNING") { "Задача уточнения уже завершена" }
+                check(db.mealDao().mealById(meal.id) == meal && db.mealDao().itemsByMeal(meal.id) == items) {
+                    "Блюдо изменилось или удалено во время анализа. Правки ИИ не применены."
                 }
-            )
+                db.mealDao().updateMeal(
+                    meal.copy(
+                        name = result.name.ifBlank { meal.name },
+                        calories = result.calories,
+                        protein = result.protein,
+                        fat = result.fat,
+                        carbs = result.carbs,
+                        aiThoughts = result.aiThoughts,
+                        reasoning = result.reasoning,
+                        confidenceScore = result.confidenceScore,
+                        healthScore = result.healthScore?.toInt(),
+                        healthNote = result.healthNote
+                    )
+                )
+                db.mealDao().deleteItemsByMeal(meal.id)
+                db.mealDao().insertItems(
+                    result.items.map { item ->
+                        MealItemEntity(
+                            id = UUID.randomUUID().toString(),
+                            mealId = meal.id,
+                            name = item.name,
+                            weightG = item.weightG,
+                            portionBasis = item.portionBasis,
+                            calorieDensity = item.calorieDensity,
+                            calories = item.calories,
+                            protein = item.protein,
+                            fat = item.fat,
+                            carbs = item.carbs,
+                            breakdown = item.breakdown
+                        )
+                    }
+                )
+                dao.setStatus(jobId, "DONE", null)
+            }
 
-            com.nutrilens.app.widget.WidgetUpdater.refresh(applicationContext)
+            runCatching { com.nutrilens.app.widget.WidgetUpdater.refresh(applicationContext) }
             // Уточнение пишется напрямую через DAO, минуя репозиторий — пушим здесь.
-            com.nutrilens.app.leaderboard.LeaderboardSync.pushAsync(applicationContext)
-            dao.setStatus(jobId, "DONE", null)
+            runCatching { com.nutrilens.app.leaderboard.LeaderboardSync.pushAsync(applicationContext) }
             NotificationHelper.post(
                 applicationContext,
                 NotificationHelper.CHANNEL_ANALYSIS,
@@ -131,7 +140,10 @@ class MealRefinementWorker(
                 )
             )
             Result.success()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            if (dao.byId(jobId)?.status == "DONE") return Result.success()
             var error = e.message ?: e.javaClass.simpleName
             val lower = error.lowercase()
             // Та же подсказка про фоновые ограничения, что и в анализе еды.

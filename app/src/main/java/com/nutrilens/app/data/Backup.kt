@@ -1,223 +1,238 @@
 package com.nutrilens.app.data
 
 import android.content.Context
+import android.net.Uri
 import androidx.room.withTransaction
+import com.nutrilens.app.bg.ReminderSync
+import com.nutrilens.app.data.BackupArchive.copyLimited
+import com.nutrilens.app.widget.WidgetUpdater
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonNull
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.decodeFromJsonElement
-import kotlinx.serialization.json.encodeToJsonElement
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.put
+import kotlinx.serialization.encodeToString
 import java.io.File
+import java.util.UUID
 
-/**
- * Экспорт/импорт полной резервной копии приложения.
- * Формат JSON: settings, meals, favorites, weights, water, workouts,
- * habits, body_measurements, chat_history (сырой массив из ChatStore), grocery (сырой объект из GroceryStore).
- * Старые копии без body_measurements читаются как «замеров нет».
- * settings сериализуется целиком (encodeDefaults), поэтому план режима «Сжигание жира»
- * (planCalories…planTargetFat) попадает в копию сам; в копиях до 3.21 этих полей нет —
- * берутся значения по умолчанию (плана нет), и он пересчитается при следующем запуске.
- * С 3.22 — check_ins (недельные чек-ины) и настройки чек-ина в settings; в старых копиях
- * их нет — чек-инов нет, день чек-ина воскресенье, цель силовых 3.
- * С 3.23 — day_activity (шаги и «поспал 8 часов» по дням) и настройки шагов в settings;
- * в старых копиях их нет — активности нет, шаги выключены, цель 8000.
- * С 3.24 — программа с этапами (settings.fatBurnProgram, JSON-строка) и смена этапа в check_ins;
- * в старых копиях их нет — программа соберётся сама из даты включения режима при первом запуске.
- */
-object Backup {
-    private const val ERROR_MESSAGE = "Неверный формат файла резервной копии"
+/** Доступ к локальным снимкам, экспорту и импорту сериализован с фоновым воркером. */
+internal object Backup {
+    private val lock = Mutex()
+    private const val KEEP = 3
+    private fun directory(context: Context) = File(context.noBackupFilesDir, "backups").apply { mkdirs() }
 
-    private val json = Json {
-        ignoreUnknownKeys = true
-        encodeDefaults = true
+    fun localFiles(context: Context): List<File> = directory(context).listFiles().orEmpty()
+        .filter { it.isFile && it.extension == "zip" }.sortedByDescending { it.lastModified() }
+
+    private suspend fun snapshot(context: Context, db: NutriLensDatabase): BackupData {
+        val chat = File(context.filesDir, ChatStore.FILE_NAME)
+        val grocery = File(context.filesDir, GroceryStore.FILE_NAME)
+        val history = if (chat.exists()) BackupCodec.json.decodeFromString<List<ChatMessage>>(chat.readText()) else emptyList()
+        val shopping = if (grocery.exists()) BackupCodec.json.decodeFromString<GroceryData>(grocery.readText()) else null
+        return db.withTransaction {
+            BackupData(
+                settings = db.settingsDao().get(),
+                meals = db.mealDao().allMeals(),
+                items = db.mealDao().allItems(),
+                images = db.mealDao().allImages(),
+                favorites = db.favoriteDao().allList(),
+                weights = db.weightDao().all(),
+                water = db.waterDao().all(),
+                workouts = db.workoutDao().all(),
+                habits = db.habitLogDao().all(),
+                measurements = db.bodyMeasurementDao().all(),
+                checkIns = db.checkInDao().all(),
+                activity = db.dayActivityDao().all(),
+                recipes = db.recipeDao().all().map { recipeJson.decodeFromString<Recipe>(it.json) },
+                chat = history,
+                grocery = shopping
+            )
+        }
     }
 
-    private suspend fun readRaw(context: Context, fileName: String): String? = withContext(Dispatchers.IO) {
-        val f = File(context.filesDir, fileName)
-        if (f.exists()) f.readText() else null
+    /** Публикуем только закрытый архив. Сбой записи не затрагивает ни одну готовую копию. */
+    private fun saveLocal(context: Context, data: BackupData): File {
+        val dir = directory(context)
+        val temp = File.createTempFile("writing-", ".part", dir)
+        try {
+            BackupArchive.write(data.checked(), context.filesDir, temp.outputStream())
+            val archive = File(dir, "NutriLens-${System.currentTimeMillis()}.zip")
+            check(temp.renameTo(archive)) { "Не удалось сохранить резервную копию" }
+            localFiles(context).drop(KEEP).forEach { it.delete() }
+            return archive
+        } finally {
+            temp.delete()
+        }
     }
 
-    suspend fun exportJson(context: Context, db: NutriLensDatabase): String = withContext(Dispatchers.IO) {
-        val settings = db.settingsDao().get()
-        val meals = db.mealDao().allMeals()
-        val favorites = db.favoriteDao().allList()
-        val weights = db.weightDao().all()
-        val water = db.waterDao().all()
-        val workouts = db.workoutDao().all()
-        val habits = db.habitLogDao().all()
-        val measurements = db.bodyMeasurementDao().all()
-        val checkIns = db.checkInDao().all()
-        val activity = db.dayActivityDao().all()
-
-        val chatRaw = readRaw(context, ChatStore.FILE_NAME)
-        val groceryRaw = readRaw(context, GroceryStore.FILE_NAME)
-
-        buildJsonObject {
-            put("settings", settings?.let { json.encodeToJsonElement(it) } ?: JsonNull)
-            put("meals", json.encodeToJsonElement(meals))
-            put("favorites", json.encodeToJsonElement(favorites))
-            put("weights", json.encodeToJsonElement(weights))
-            put("water", json.encodeToJsonElement(water))
-            put("workouts", json.encodeToJsonElement(workouts))
-            put("habits", json.encodeToJsonElement(habits))
-            put("body_measurements", json.encodeToJsonElement(measurements))
-            put("check_ins", json.encodeToJsonElement(checkIns))
-            put("day_activity", json.encodeToJsonElement(activity))
-            put(
-                "chat_history",
-                chatRaw?.let { raw -> runCatching { json.parseToJsonElement(raw) }.getOrNull() }
-                    ?: JsonArray(emptyList())
-            )
-            put(
-                "leaderboard_player_id",
-                kotlinx.serialization.json.JsonPrimitive(
-                    com.nutrilens.app.leaderboard.PlayerIdentity.id(context)
-                )
-            )
-            put("recipes", recipesForBackup(db))
-            put("leaderboard_player_secret", kotlinx.serialization.json.JsonPrimitive(com.nutrilens.app.leaderboard.PlayerIdentity.secret(context)))
-            put(
-                "grocery",
-                groceryRaw?.let { raw -> runCatching { json.parseToJsonElement(raw) }.getOrNull() }
-                    ?: JsonNull
-            )
-        }.toString()
+    suspend fun createLocal(context: Context): File = withContext(Dispatchers.IO) {
+        lock.withLock {
+            saveLocal(context, snapshot(context, NutriLensDatabase.getInstance(context)))
+        }
     }
 
-    suspend fun importJson(context: Context, db: NutriLensDatabase, jsonString: String) {
-        val root = try {
-            json.parseToJsonElement(jsonString).jsonObject
-        } catch (e: Exception) {
-            throw RuntimeException(ERROR_MESSAGE)
+    suspend fun export(context: Context, uri: Uri, withPhotos: Boolean) = withContext(Dispatchers.IO) {
+        lock.withLock {
+            val data = snapshot(context, NutriLensDatabase.getInstance(context)).checked()
+            val output = context.contentResolver.openOutputStream(uri, "wt") ?: error("Нет доступа к файлу")
+            output.use {
+                if (withPhotos) BackupArchive.write(data, context.filesDir, it)
+                else {
+                    val portable = data.mapFiles { null }.copy(images = null)
+                    it.write(BackupCodec.encode(portable).toByteArray())
+                }
+            }
+        }
+    }
+
+    class Preview(val data: BackupData, val staging: File) {
+        val summary: String get() = buildString {
+            append("В копии ${data.meals.size} записей еды, ${data.images.orEmpty().count { it.kind == "FULL" }} фото блюд, ")
+            append("${data.weights.size} взвешиваний и ${data.checkIns.orEmpty().size} чек-инов. ")
+            append("Дневник и настройки будут заменены, рецепты добавятся к книге. ")
+            append("Перед заменой сохраним текущие данные на устройстве.")
+        }
+    }
+
+    suspend fun prepare(context: Context, uri: Uri): Preview = withContext(Dispatchers.IO) {
+        val temp = File.createTempFile("incoming-", ".tmp", context.cacheDir)
+        try {
+            val input = context.contentResolver.openInputStream(uri) ?: error("Нет доступа к файлу")
+            input.use { stream ->
+                temp.outputStream().use { stream.copyLimited(it, context.cacheDir.usableSpace - 16L * 1024 * 1024) }
+            }
+            prepare(context, temp)
+        } finally {
+            temp.delete()
+        }
+    }
+
+    suspend fun prepare(context: Context, file: File): Preview = withContext(Dispatchers.IO) {
+        lock.withLock {
+            val staging = File(context.filesDir, "photos/restore-${UUID.randomUUID()}")
+            check(staging.mkdirs()) { "Нет места для восстановления" }
+            try {
+                Preview(BackupArchive.read(file, staging), staging)
+            } catch (e: Exception) {
+                staging.deleteRecursively()
+                throw IllegalArgumentException("Некорректная или неполная копия NutriLens. Проверьте файл и свободное место.", e)
+            }
+        }
+    }
+
+    /** Сначала готовим файлы рядом с конечными. При ошибке транзакции возвращаем старые версии. */
+    private class Replacement(private val target: File, private val folder: File) {
+        private val old = File(folder, "${target.name}.old")
+        private val fresh = File(folder, "${target.name}.new")
+        private var installed = false
+
+        fun stage(content: String?) {
+            if (content != null) fresh.writeText(content)
         }
 
-        // Бэкап из веб-версии — поля хранятся JSON-строками: конвертируем.
-        // Рецепты — в обоих форматах одинаковые: добавляются к книге, а не заменяют её.
-        importRecipesFromBackup(db, root["recipes"])
-
-        if (WebBackupImport.isWebFormat(root)) {
-            WebBackupImport.import(context, db, root)
-            return
+        fun install() {
+            if (target.exists()) check(target.renameTo(old))
+            if (fresh.exists()) check(fresh.renameTo(target))
+            installed = true
         }
 
-        // Свой id в лидерборде переезжает вместе с данными — без дубля в таблице.
-        (root["leaderboard_player_id"] as? kotlinx.serialization.json.JsonPrimitive)
-            ?.content
-            ?.let { com.nutrilens.app.leaderboard.PlayerIdentity.restore(context, it) }
-        (root["leaderboard_player_secret"] as? kotlinx.serialization.json.JsonPrimitive)
-            ?.content
-            ?.let { com.nutrilens.app.leaderboard.PlayerIdentity.restoreSecret(context, it) }
-
-        db.withTransaction {
-            db.settingsDao().deleteAll()
-            db.mealDao().deleteAll()
-            db.mealDao().deleteAllImages()
-            db.mealDao().deleteAllItems()
-            db.favoriteDao().deleteAll()
-            db.weightDao().deleteAll()
-            db.waterDao().deleteAll()
-            db.workoutDao().deleteAll()
-            db.habitLogDao().deleteAll()
-            db.bodyMeasurementDao().deleteAll()
-            db.checkInDao().deleteAll()
-            db.dayActivityDao().deleteAll()
-
-            val settings = try {
-                root["settings"]?.let { json.decodeFromJsonElement<SettingsEntity?>(it) }
-            } catch (e: Exception) {
-                throw RuntimeException(ERROR_MESSAGE)
-            }
-            settings?.let { db.settingsDao().upsert(it) }
-
-            val meals = try {
-                json.decodeFromJsonElement<List<MealEntity>>(root["meals"] ?: JsonArray(emptyList()))
-            } catch (e: Exception) {
-                throw RuntimeException(ERROR_MESSAGE)
-            }
-            meals.forEach { db.mealDao().insertMeal(it) }
-
-            val favorites = try {
-                json.decodeFromJsonElement<List<FavoriteEntity>>(root["favorites"] ?: JsonArray(emptyList()))
-            } catch (e: Exception) {
-                throw RuntimeException(ERROR_MESSAGE)
-            }
-            favorites.forEach { db.favoriteDao().upsert(it) }
-
-            val weights = try {
-                json.decodeFromJsonElement<List<WeightEntity>>(root["weights"] ?: JsonArray(emptyList()))
-            } catch (e: Exception) {
-                throw RuntimeException(ERROR_MESSAGE)
-            }
-            weights.forEach { db.weightDao().upsert(it) }
-
-            val water = try {
-                json.decodeFromJsonElement<List<WaterEntity>>(root["water"] ?: JsonArray(emptyList()))
-            } catch (e: Exception) {
-                throw RuntimeException(ERROR_MESSAGE)
-            }
-            water.forEach { db.waterDao().upsert(it) }
-
-            val workouts = try {
-                json.decodeFromJsonElement<List<WorkoutEntity>>(root["workouts"] ?: JsonArray(emptyList()))
-            } catch (e: Exception) {
-                throw RuntimeException(ERROR_MESSAGE)
-            }
-            workouts.forEach { db.workoutDao().upsert(it) }
-
-            val habits = try {
-                json.decodeFromJsonElement<List<HabitLogEntity>>(root["habits"] ?: JsonArray(emptyList()))
-            } catch (e: Exception) {
-                throw RuntimeException(ERROR_MESSAGE)
-            }
-            habits.forEach { db.habitLogDao().insert(it) }
-
-            // Замеры появились в 3.20: в старых копиях поля нет — просто пусто.
-            val measurements = try {
-                json.decodeFromJsonElement<List<BodyMeasurementEntity>>(root["body_measurements"] ?: JsonArray(emptyList()))
-            } catch (e: Exception) {
-                throw RuntimeException(ERROR_MESSAGE)
-            }
-            measurements.forEach { db.bodyMeasurementDao().upsert(it) }
-
-            // Чек-ины появились в 3.22: в старых копиях поля нет — просто пусто.
-            val checkIns = try {
-                json.decodeFromJsonElement<List<CheckInEntity>>(root["check_ins"] ?: JsonArray(emptyList()))
-            } catch (e: Exception) {
-                throw RuntimeException(ERROR_MESSAGE)
-            }
-            checkIns.forEach { db.checkInDao().upsert(it) }
-
-            // Активность дня появилась в 3.23: в старых копиях поля нет — просто пусто.
-            val activity = try {
-                json.decodeFromJsonElement<List<DayActivityEntity>>(root["day_activity"] ?: JsonArray(emptyList()))
-            } catch (e: Exception) {
-                throw RuntimeException(ERROR_MESSAGE)
-            }
-            activity.forEach { db.dayActivityDao().upsert(it) }
+        fun rollback() {
+            if (installed) target.delete()
+            if (old.exists()) check(old.renameTo(target))
         }
 
-        root["chat_history"]?.let { element ->
-            if (element !is JsonArray) throw RuntimeException(ERROR_MESSAGE)
-            val messages = try {
-                json.decodeFromJsonElement<List<ChatMessage>>(element)
-            } catch (e: Exception) {
-                throw RuntimeException(ERROR_MESSAGE)
-            }
-            ChatStore.save(context, messages)
-        }
+        fun finish() { old.delete() }
+    }
 
-        root["grocery"]?.let { element ->
-            val data = try {
-                json.decodeFromJsonElement<GroceryData?>(element)
+    suspend fun restore(context: Context, preview: Preview) = withContext(Dispatchers.IO + NonCancellable) {
+        lock.withLock {
+            val db = NutriLensDatabase.getInstance(context)
+            val previous = snapshot(context, db)
+            val data = preview.data
+            val files = mutableListOf<Replacement>()
+            val obsolete = mutableListOf<String>()
+            try {
+                data.chat?.let {
+                    val chat = Replacement(File(context.filesDir, ChatStore.FILE_NAME), preview.staging)
+                    chat.stage(BackupCodec.json.encodeToString(it))
+                    files += chat
+                    obsolete += previous.chat.orEmpty().flatMap { message -> message.imagePaths }
+                }
+                if (data.grocery != null || data.source == "nutrilens-android") {
+                    val grocery = Replacement(File(context.filesDir, GroceryStore.FILE_NAME), preview.staging)
+                    grocery.stage(data.grocery?.let { BackupCodec.json.encodeToString(it) })
+                    files += grocery
+                }
+                saveLocal(context, previous)
+                db.withTransaction {
+                    check(db.analysisJobDao().active().isEmpty() && db.refinementJobDao().active().isEmpty() &&
+                        db.toolJobDao().active().isEmpty()) { "Дождитесь завершения анализа и повторите импорт" }
+                    for (paths in db.analysisJobDao().failedPhotoPaths()) {
+                        val entries = runCatching { BackupCodec.json.decodeFromString<List<String>>(paths) }.getOrNull()
+                        entries.orEmpty().forEach { obsolete += it.split('|') }
+                    }
+                    val mealIds = data.meals.map { it.id }.toSet()
+                    val images = data.images ?: previous.images.orEmpty().filter { it.mealId in mealIds }
+                    val items = data.items ?: previous.items.orEmpty().filter { it.mealId in mealIds }
+                    obsolete += previous.images.orEmpty().map { it.path } - images.map { it.path }.toSet()
+                    db.analysisJobDao().clearForRestore()
+                    db.refinementJobDao().clearForRestore()
+                    db.toolJobDao().clearForRestore()
+                    val current = db.settingsDao().get() ?: SettingsEntity()
+                    db.settingsDao().upsert((data.settings ?: SettingsEntity()).copy(
+                        apiKey = current.apiKey, nanoApiKey = current.nanoApiKey,
+                        nanoApiEndpoint = current.nanoApiEndpoint, updateRepo = current.updateRepo
+                    ))
+                    db.mealDao().deleteAllImages()
+                    db.mealDao().deleteAllItems()
+                    db.mealDao().deleteAll()
+                    data.meals.forEach { db.mealDao().insertMeal(it) }
+                    db.mealDao().insertItems(items)
+                    db.mealDao().insertImages(images)
+                    db.favoriteDao().deleteAll()
+                    data.favorites.forEach { db.favoriteDao().upsert(it) }
+                    db.weightDao().deleteAll()
+                    data.weights.forEach { db.weightDao().upsert(it) }
+                    db.waterDao().deleteAll()
+                    data.water.forEach { db.waterDao().upsert(it) }
+                    db.workoutDao().deleteAll()
+                    data.workouts.forEach { db.workoutDao().upsert(it) }
+                    db.habitLogDao().deleteAll()
+                    data.habits.forEach { db.habitLogDao().insert(it) }
+                    data.measurements?.let { rows ->
+                        db.bodyMeasurementDao().deleteAll()
+                        rows.forEach { db.bodyMeasurementDao().upsert(it) }
+                    }
+                    data.checkIns?.let { rows ->
+                        db.checkInDao().deleteAll()
+                        rows.forEach { db.checkInDao().upsert(it) }
+                    }
+                    data.activity?.let { rows ->
+                        db.dayActivityDao().deleteAll()
+                        rows.forEach { db.dayActivityDao().upsert(it) }
+                    }
+                    data.recipes.forEach { recipe ->
+                        db.recipeDao().upsert(RecipeEntity(recipe.id, recipeJson.encodeToString(recipe), recipe.createdAt, recipe.favorite))
+                    }
+                    files.forEach { it.install() }
+                }
             } catch (e: Exception) {
-                throw RuntimeException(ERROR_MESSAGE)
+                files.asReversed().forEach { it.rollback() }
+                preview.staging.deleteRecursively()
+                throw e
             }
-            data?.let { GroceryStore.save(context, it) }
+            files.forEach { it.finish() }
+            preview.staging.delete() // Удаляет только пустую папку.
+            val mediaDirs = listOf("photos", "chat_images").map { File(context.filesDir, it).canonicalFile }
+            obsolete.forEach { path ->
+                runCatching {
+                    val file = File(path).canonicalFile
+                    if (file.isFile && mediaDirs.any { file.toPath().startsWith(it.toPath()) }) file.delete()
+                }
+            }
+            DataEvents.notifyChanged()
+            WidgetUpdater.refresh(context)
+            ReminderSync.sync(context)
         }
     }
 }

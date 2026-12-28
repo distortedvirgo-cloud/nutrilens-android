@@ -2,7 +2,6 @@ package com.nutrilens.app.ai
 
 import android.util.Base64
 import android.util.Log
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
@@ -17,17 +16,12 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import okhttp3.Call
-import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
 import java.io.IOException
 import java.util.concurrent.TimeUnit
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 /**
  * Клиент NanoGPT (OpenAI-совместимый эндпоинт chat/completions). Порт веб-версии
@@ -65,7 +59,8 @@ object NanoGptApi {
         jsonMode: Boolean,
         reasoningEffort: String? = null,
         /** Очередь NanoGPT; null — обычная. У flex нет маршрутов для видео: 503 all_fallbacks_failed. */
-        serviceTier: String? = defaultNanoServiceTier(model)
+        serviceTier: String? = defaultNanoServiceTier(model),
+        onModel: ((String) -> Unit)? = null
     ): String {
         val base = endpoint.ifBlank { "https://nano-gpt.com" }.trimEnd('/')
         val body = buildJsonObject {
@@ -126,6 +121,7 @@ object NanoGptApi {
         }
 
         val t0 = System.currentTimeMillis()
+        var routedModel = model
         val responseBody = try {
             withNanoGptTierFallback(
                 body,
@@ -133,6 +129,7 @@ object NanoGptApi {
                     model == NANO_MODEL_SENIOR && messages.none { it.videoUrls.isNotEmpty() }
                 }
             ) { payload ->
+                routedModel = payload.getValue("model").jsonPrimitive.content
                 val request = Request.Builder()
                     .url("$base/api/v1/chat/completions")
                     .addHeader("Authorization", "Bearer $apiKey")
@@ -142,11 +139,12 @@ object NanoGptApi {
                 execute(request)
             }
         } catch (e: Exception) {
-            Log.e("NutriChat", "complete $model failed after ${System.currentTimeMillis() - t0}ms", e)
+            Log.e("NutriChat", "complete $routedModel failed after ${System.currentTimeMillis() - t0}ms", e)
             throw e
         }
-        Log.d("NutriChat", "complete $model ok ${System.currentTimeMillis() - t0}ms")
+        Log.d("NutriChat", "complete $routedModel ok ${System.currentTimeMillis() - t0}ms")
         val root = json.parseToJsonElement(responseBody).jsonObject
+        onModel?.invoke((root["model"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: routedModel)
         val text = root["choices"]?.jsonArray?.firstOrNull()
             ?.jsonObject?.get("message")?.jsonObject?.get("content")
             ?.jsonPrimitive?.contentOrNull
@@ -250,27 +248,14 @@ object NanoGptApi {
         return finalizeMeal(second)
     }
 
-    private suspend fun execute(request: Request): String = suspendCancellableCoroutine { cont ->
-        val call = client.newCall(request)
-        cont.invokeOnCancellation { call.cancel() }
-        call.enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                if (cont.isActive) cont.resumeWithException(readableNetworkError(e))
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                response.use { resp ->
-                    val body = resp.body?.string().orEmpty()
-                    if (resp.isSuccessful) {
-                        cont.resume(body)
-                    } else {
-                        cont.resumeWithException(
-                            NanoGptHttpException(resp.code, body)
-                        )
-                    }
-                }
-            }
-        })
+    private suspend fun execute(request: Request): String {
+        val (status, body) = try {
+            client.newCall(request).awaitBody()
+        } catch (e: IOException) {
+            throw readableNetworkError(e)
+        }
+        if (status !in 200..299) throw NanoGptHttpException(status, body)
+        return body
     }
 
     /** Читаемые сообщения для сетевых сбоев — они попадают в карточку сбоя и уведомление. */
@@ -322,12 +307,14 @@ object NanoGptApi {
         // 2) Реальный крошечный вызов модели: отвечает ли она вообще.
         report.append("\n2) Тестовый вызов $simpleModel: ")
         val t1 = System.currentTimeMillis()
+        var actualModel = simpleModel
         try {
             complete(
                 apiKey, endpoint, simpleModel, null,
-                listOf(Msg("user", "Ответь ровно одним словом: работает")), jsonMode = false
+                listOf(Msg("user", "Ответь ровно одним словом: работает")), jsonMode = false,
+                onModel = { actualModel = it }
             )
-            report.append("OK за ${((System.currentTimeMillis() - t1) / 100) / 10.0} с — соединение в порядке")
+            report.append("OK за ${((System.currentTimeMillis() - t1) / 100) / 10.0} с. Ответила модель $actualModel")
         } catch (e: Exception) {
             report.append("СБОЙ — ${e.message?.take(160)}")
         }
@@ -339,7 +326,9 @@ internal fun defaultNanoServiceTier(model: String): String? =
     if (model == NANO_MODEL_SENIOR) null else "flex"
 
 internal class NanoGptHttpException(val statusCode: Int, val responseBody: String) :
-    RuntimeException("NanoGPT HTTP $statusCode: ${responseBody.take(300)}")
+    RuntimeException("NanoGPT HTTP $statusCode: ${responseBody.take(300)}") {
+    val permanent: Boolean get() = statusCode in 400..499 && statusCode !in setOf(408, 429)
+}
 
 /** Retry a rejected flex route, then use the fallback model only for model unavailability. */
 internal suspend fun withNanoGptTierFallback(

@@ -100,6 +100,8 @@ object NotificationHelper {
     ): Intent {
         return Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+            // Extras не входят в идентичность PendingIntent. Различаем маршруты виджетов и уведомлений.
+            action = "com.nutrilens.app.OPEN." + (navigate ?: "home")
             if (navigate != null) putExtra("navigate", navigate)
             if (date != null) putExtra("date", date)
         }

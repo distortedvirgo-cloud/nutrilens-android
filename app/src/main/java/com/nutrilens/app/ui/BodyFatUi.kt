@@ -117,7 +117,7 @@ class BodyFatViewModel(application: Application) : AndroidViewModel(application)
         // Режим или цель поменялись (в т.ч. с другого экрана) — пересчёт и свежее превью.
         viewModelScope.launch {
             settingsRepo.observe()
-                .map { it.targetFatPercent }
+                .map { it.targetFatPercent to it.fatBurnProgram }
                 .distinctUntilChanged()
                 .collect { refreshPlan() }
         }
@@ -431,6 +431,7 @@ fun BodyFatGoalSection(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             if (target != null) {
+                ProgramPauseBlock(settings, onPause = programViewModel::pause, onResume = programViewModel::resume)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("Целевой процент", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
@@ -453,7 +454,6 @@ fun BodyFatGoalSection(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                ProgramPauseBlock(settings, onPause = programViewModel::pause, onResume = programViewModel::resume)
                 val male = BodyComposition.isMale(settings)
                 SegmentedSwitcher(
                     options = listOf(true to "Мужчина", false to "Женщина"),

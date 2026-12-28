@@ -1,12 +1,13 @@
 package com.nutrilens.app.data
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
 import kotlinx.serialization.Serializable
 
 @Serializable
-@Entity(tableName = "meals")
+@Entity(tableName = "meals", indices = [Index(value = ["date", "time"])])
 data class MealEntity(
     @PrimaryKey val id: String,
     val date: String, // "YYYY-MM-DD"
@@ -26,6 +27,7 @@ data class MealEntity(
     val createdAt: Long = System.currentTimeMillis()
 )
 
+@Serializable
 @Entity(tableName = "meal_images", indices = [Index("mealId")])
 data class MealImageEntity(
     @PrimaryKey val id: String,
@@ -35,6 +37,7 @@ data class MealImageEntity(
     val sortIndex: Int = 0
 )
 
+@Serializable
 @Entity(tableName = "meal_items", indices = [Index("mealId")])
 data class MealItemEntity(
     @PrimaryKey val id: String,
@@ -79,7 +82,8 @@ data class WaterEntity(
 @Entity(tableName = "workouts")
 data class WorkoutEntity(
     @PrimaryKey val date: String,
-    val done: Boolean = false
+    val done: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val fromTrainingImport: Boolean = false
 )
 
 @Serializable
@@ -99,7 +103,7 @@ data class SettingsEntity(
     val proteinGoal: Double? = null,
     val fatGoal: Double? = null,
     val carbsGoal: Double? = null,
-    val userContext: String = "Я мужчина, 85 кг, жарю на 5г масла",
+    val userContext: String = "",
     val breakfastReminderEnabled: Boolean = true,
     val breakfastTime: String = "08:00",
     val lunchReminderEnabled: Boolean = true,
@@ -166,7 +170,8 @@ data class AnalysisJobEntity(
     val photoPaths: String = "[]", // JSON-массив абсолютных путей
     val createdAt: Long = System.currentTimeMillis(),
     val mealId: String? = null,
-    val error: String? = null
+    val error: String? = null,
+    val localDateTime: String? = null
 )
 
 /** Задача уточнения уже добавленного блюда («Поправить»): ИИ пересчитывает с учётом правки. */

@@ -99,7 +99,6 @@ import com.nutrilens.app.data.MealRepository
 import com.nutrilens.app.data.NutriLensDatabase
 import com.nutrilens.app.data.SettingsEntity
 import com.nutrilens.app.data.SettingsRepository
-import com.nutrilens.app.data.WaterRepository
 import com.nutrilens.app.insights.Insight
 import com.nutrilens.app.insights.InsightContext
 import com.nutrilens.app.insights.buildInsights
@@ -115,6 +114,9 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -131,6 +133,7 @@ private val HABITS = listOf(
     "no_late" to "Не есть за 3 ч до сна"
 )
 
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class AssistantViewModel(application: Application) : AndroidViewModel(application) {
 
     private val database = NutriLensDatabase.getInstance(application)
@@ -141,15 +144,16 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         database.workoutDao()
     )
     private val settingsRepository = SettingsRepository(database.settingsDao())
-    private val waterRepository = WaterRepository(database.waterDao())
     private val habitsRepository = HabitsRepository(database.habitLogDao())
 
-    private val today = LocalDate.now().toString()
+    private val today = MutableStateFlow(LocalDate.now())
+
+    fun onDayChanged(date: LocalDate) { today.value = date }
 
     val settings: StateFlow<SettingsEntity> = settingsRepository.observe()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SettingsEntity())
 
-    val meals = mealRepository.observeDayMeals(today)
+    val meals = today.flatMapLatest { mealRepository.observeDayMeals(it.toString()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     private val _waterMl = MutableStateFlow(0)
@@ -186,23 +190,23 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
 
     init {
         viewModelScope.launch {
-            _waterMl.value = mealRepository.getWaterMl(today)
-            _workoutDone.value = mealRepository.getWorkoutDone(today)
-            _streak.value = calcStreak(mealRepository.allMealDates().toSet(), LocalDate.now())
-            _hasAnyMeals.value = mealRepository.allMealDates().isNotEmpty()
-            _lastWeight.value = mealRepository.getLatestWeight()
-            _fatPercent.value = database.latestFatPercent()
+            combine(today, database.observeChanges("meals")) { date, _ -> date }
+                .collectLatest { date ->
+                    val dates = mealRepository.allMealDates().toSet()
+                    _streak.value = calcStreak(dates, date)
+                    _hasAnyMeals.value = dates.isNotEmpty()
+                }
         }
-        reloadChat()
         viewModelScope.launch {
-            com.nutrilens.app.data.DataEvents.changed.collect {
-                _waterMl.value = mealRepository.getWaterMl(today)
-                _workoutDone.value = mealRepository.getWorkoutDone(today)
+            val changes = database.observeChanges("water", "workouts", "weights", "body_measurements")
+            combine(today, changes) { date, _ -> date.toString() }.collectLatest { day ->
+                _waterMl.value = mealRepository.getWaterMl(day)
+                _workoutDone.value = mealRepository.getWorkoutDone(day)
                 _lastWeight.value = mealRepository.getLatestWeight()
                 _fatPercent.value = database.latestFatPercent()
             }
         }
-        habitsRepository.observeDate(today)
+        today.flatMapLatest { habitsRepository.observeDate(it.toString()) }
             .onEach { logs -> _habitIds.value = logs.map { it.habitId }.toSet() }
             .launchIn(viewModelScope)
     }
@@ -220,7 +224,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun toggleHabit(habitId: String) {
-        viewModelScope.launch { habitsRepository.toggle(today, habitId) }
+        viewModelScope.launch { habitsRepository.toggle(LocalDate.now().toString(), habitId) }
     }
 }
 
@@ -246,6 +250,7 @@ fun CoachScreen(
     onNavigate: (String) -> Unit,
     viewModel: AssistantViewModel = viewModel()
 ) {
+    ObserveCurrentDay(viewModel::onDayChanged)
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val meals by viewModel.meals.collectAsStateWithLifecycle()
     val waterMl by viewModel.waterMl.collectAsStateWithLifecycle()
@@ -261,13 +266,13 @@ fun CoachScreen(
     LaunchedEffect(Unit) { viewModel.reloadChat() }
 
     val totals = remember(meals) { getDayTotals(meals.map { it.meal }) }
-    val hour = remember { LocalTime.now().hour }
+    val hour = LocalTime.now().hour
     val greet = remember(hour) { greeting(hour) }
     val macroGoals = remember(settings, lastWeight, fatPercent) {
         effectiveMacroGoals(settings, lastWeight, fatPercent)
     }
     val waterNorm = remember(lastWeight, workoutDone) { waterNormaMl(lastWeight, workoutDone) }
-    val insights = remember(totals, settings, macroGoals, waterMl, waterNorm, streak, workoutDone, hasAnyMeals) {
+    val insights = remember(hour, totals, settings, macroGoals, waterMl, waterNorm, streak, workoutDone, hasAnyMeals) {
         buildInsights(
             InsightContext(
                 hour = hour,

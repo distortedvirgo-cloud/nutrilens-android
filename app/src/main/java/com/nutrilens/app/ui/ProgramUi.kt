@@ -697,22 +697,22 @@ fun ProgramPauseBlock(settings: SettingsEntity, onPause: () -> Unit, onResume: (
     if (since != null) {
         TonalSection(color = MaterialTheme.colorScheme.secondary) {
             Text(
-                "Программа на паузе с ${since.format(PROGRAM_DAY_MONTH)}",
+                "Сушка на паузе с ${since.format(PROGRAM_DAY_MONTH)}",
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSurface
             )
             Text(
-                "План — на уровне расхода, чек-инов и напоминаний нет. Дни паузы в этапы не идут.",
+                "Калории на поддержание веса. Этап и недельные чек-ины возобновятся вместе с программой.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Spacer(Modifier.height(10.dp))
-            GlowButton("Продолжить", onClick = onResume, icon = Icons.Rounded.PlayArrow, modifier = Modifier.fillMaxWidth())
+            GlowButton("Продолжить сушку", onClick = onResume, icon = Icons.Rounded.PlayArrow, modifier = Modifier.fillMaxWidth())
         }
     } else {
-        SoftButton("Приостановить программу", onClick = onPause, icon = Icons.Rounded.Pause, modifier = Modifier.fillMaxWidth())
+        SoftButton("Поставить сушку на паузу", onClick = onPause, icon = Icons.Rounded.Pause, modifier = Modifier.fillMaxWidth())
         Text(
-            "Отпуск, болезнь или просто нужна передышка — план станет на уровне расхода, этап подождёт.",
+            "На паузе калории перейдут на поддержание веса. Продолжить можно с того же этапа.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -747,7 +747,7 @@ fun ProgramPhaseCard(settings: SettingsEntity, modifier: Modifier = Modifier) {
         else -> "Удержание · неделя ${FatBurnProgram.weekOfPhase(program, today)} из ${phase.plannedWeeks}"
     }
     val subtitle = when {
-        program.paused -> "Этап подождёт — продолжить можно в Профиле"
+        program.paused -> "Срок этапа продлится на время паузы"
         program.completed -> "Программа пройдена — держим результат"
         phase.type == FatBurnProgram.PhaseType.BLOCK -> "Цель блока ${BodyComposition.fmt1(phase.targetFat ?: program.target)}%"
         phase.type == FatBurnProgram.PhaseType.BREAK -> "Обязательная часть программы"

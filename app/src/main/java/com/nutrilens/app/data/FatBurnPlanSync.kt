@@ -87,7 +87,9 @@ object FatBurnPlanSync {
             val db = NutriLensDatabase.getInstance(context.applicationContext)
             val settings = SettingsRepository(db.settingsDao()).get()
             val target = settings.targetFatPercent ?: return@withContext null
-            buildInput(db, settings, target, LocalDate.now(), usePrevious = true)?.let { FatBurnPlanner.compute(it) }
+            buildInput(db, settings, target, LocalDate.now(), usePrevious = true)?.let {
+                phasePlan(it, settings.fatBurnProgramState, freshBlock = false)
+            }
         } catch (e: Exception) {
             null
         }
@@ -392,6 +394,12 @@ object FatBurnPlanSync {
     /** Приостановить: план — на уровне расхода, чек-инов и напоминаний нет. */
     suspend fun pauseProgram(context: Context) = mutateProgram(context, recalc = true, freshBlock = false) { p, today ->
         FatBurnProgram.pause(p, today)
+    }.also {
+        val notifications = context.getSystemService(android.app.NotificationManager::class.java)
+        notifications?.cancel(com.nutrilens.app.bg.CheckInWorker.NOTIFICATION_ID)
+        notifications?.cancel(com.nutrilens.app.bg.CheckInWorker.NUDGE_NOTIFICATION_ID)
+        notifications?.cancel(com.nutrilens.app.bg.CheckInWorker.CYCLE_NOTIFICATION_ID)
+        notifications?.cancel(1002)
     }
 
     /**
@@ -448,6 +456,7 @@ object FatBurnPlanSync {
                 val program = settings.fatBurnProgramState ?: return@withContext
                 val today = LocalDate.now()
                 val next = transform(program, today)
+                if (next == program) return@withContext
                 val plan = if (recalc) {
                     buildInput(db, settings, target, today, usePrevious = true)?.let { phasePlan(it, next, freshBlock) }
                 } else null
@@ -504,6 +513,7 @@ object FatBurnPlanSync {
         val repo = SettingsRepository(db.settingsDao())
         val today = LocalDate.now()
         val todayStr = today.toString()
+        if (!repo.get().checkInsActive || weightKg !in 30.0..300.0) return null
 
         // 1. Сначала сохраняем то, что ввёл человек: вес сегодня, замер и рост.
         db.weightDao().upsert(WeightEntity(todayStr, weightKg))

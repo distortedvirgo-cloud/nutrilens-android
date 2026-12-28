@@ -6,6 +6,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.Serializable
 
@@ -35,6 +36,39 @@ object StepsSource {
 
 @Dao
 interface DayActivityDao {
+    @Transaction
+    suspend fun setSleptWell(date: String, value: Boolean?) {
+        val current = byDate(date) ?: DayActivityEntity(date)
+        upsert(current.copy(sleptWell = value))
+    }
+
+    /** Ручные шаги; null — убрать ручное значение, дальше снова считает телефон. */
+    @Transaction
+    suspend fun setManualSteps(date: String, steps: Int?) {
+        val current = byDate(date) ?: DayActivityEntity(date)
+        upsert(
+            if (steps == null) current.copy(steps = null, stepsSource = null)
+            else current.copy(steps = steps.coerceIn(0, 200_000), stepsSource = StepsSource.MANUAL)
+        )
+    }
+
+    /**
+     * Шаги от Health Connect или датчика. Ручное значение не трогаем. Если день уже
+     * посчитан Health Connect (он видит и часы/браслет), датчик телефона перезаписывает
+     * его только большим числом — чтобы источник не «прыгал», когда HC разок не ответил.
+     */
+    @Transaction
+    suspend fun setAutoSteps(date: String, steps: Int, source: String) {
+        val current = byDate(date) ?: DayActivityEntity(date)
+        if (current.stepsSource == StepsSource.MANUAL) return
+        val existing = current.steps
+        if (source == StepsSource.SENSOR && current.stepsSource == StepsSource.HEALTH_CONNECT &&
+            existing != null && existing >= steps
+        ) return
+        if (existing == steps && current.stepsSource == source) return
+        upsert(current.copy(steps = steps.coerceAtLeast(0), stepsSource = source))
+    }
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: DayActivityEntity)
 
@@ -66,33 +100,9 @@ class DayActivityRepository(private val dao: DayActivityDao) {
 
     suspend fun ensureDay(date: String) = dao.insertIfMissing(DayActivityEntity(date))
 
-    suspend fun setSleptWell(date: String, value: Boolean?) {
-        val current = dao.byDate(date) ?: DayActivityEntity(date)
-        dao.upsert(current.copy(sleptWell = value))
-    }
+    suspend fun setSleptWell(date: String, value: Boolean?) = dao.setSleptWell(date, value)
 
-    /** Ручные шаги; null — убрать ручное значение, дальше снова считает телефон. */
-    suspend fun setManualSteps(date: String, steps: Int?) {
-        val current = dao.byDate(date) ?: DayActivityEntity(date)
-        dao.upsert(
-            if (steps == null) current.copy(steps = null, stepsSource = null)
-            else current.copy(steps = steps.coerceIn(0, 200_000), stepsSource = StepsSource.MANUAL)
-        )
-    }
+    suspend fun setManualSteps(date: String, steps: Int?) = dao.setManualSteps(date, steps)
 
-    /**
-     * Шаги от Health Connect или датчика. Ручное значение не трогаем. Если день уже
-     * посчитан Health Connect (он видит и часы/браслет), датчик телефона перезаписывает
-     * его только большим числом — чтобы источник не «прыгал», когда HC разок не ответил.
-     */
-    suspend fun setAutoSteps(date: String, steps: Int, source: String) {
-        val current = dao.byDate(date) ?: DayActivityEntity(date)
-        if (current.stepsSource == StepsSource.MANUAL) return
-        val existing = current.steps
-        if (source == StepsSource.SENSOR && current.stepsSource == StepsSource.HEALTH_CONNECT &&
-            existing != null && existing >= steps
-        ) return
-        if (existing == steps && current.stepsSource == source) return
-        dao.upsert(current.copy(steps = steps.coerceAtLeast(0), stepsSource = source))
-    }
+    suspend fun setAutoSteps(date: String, steps: Int, source: String) = dao.setAutoSteps(date, steps, source)
 }

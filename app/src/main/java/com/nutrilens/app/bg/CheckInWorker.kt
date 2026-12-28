@@ -1,6 +1,7 @@
 package com.nutrilens.app.bg
 
 import android.content.Context
+import com.nutrilens.app.data.checkInsActive
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.nutrilens.app.data.CoachNudges
@@ -25,7 +26,7 @@ class CheckInWorker(context: Context, params: WorkerParameters) : CoroutineWorke
     override suspend fun doWork(): Result {
         val settings = SettingsRepository(NutriLensDatabase.getInstance(applicationContext).settingsDao()).get()
         // Чек-ин начинается со взвешивания — уважаем переключатель «Взвешивание» в настройках.
-        if (!settings.weighInReminderEnabled || settings.targetFatPercent == null) return Result.success()
+        if (!settings.weighInReminderEnabled || !settings.checkInsActive) return Result.success()
         val today = LocalDate.now()
         // 3.29: одно напоминание программы в день — по важности: чек-ин, цикл, подсказка.
         notifyCheckIn(today, settings)

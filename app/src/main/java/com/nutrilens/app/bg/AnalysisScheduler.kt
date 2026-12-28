@@ -2,8 +2,13 @@ package com.nutrilens.app.bg
 
 import com.nutrilens.app.data.AnalysisJobEntity
 import android.content.Context
-import android.net.Uri
+import android.os.Build
+import androidx.room.withTransaction
+import androidx.work.ExistingWorkPolicy
+import androidx.work.ListenableWorker
 import androidx.work.Constraints
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
@@ -14,7 +19,6 @@ import com.nutrilens.app.data.AnalysisJobRepository
 import com.nutrilens.app.data.NutriLensDatabase
 import com.nutrilens.app.data.RefinementJobEntity
 import com.nutrilens.app.data.ToolJobRepository
-import java.io.File
 import java.util.UUID
 
 /**
@@ -22,28 +26,54 @@ import java.util.UUID
  */
 object AnalysisScheduler {
 
-    /**
-     * Подготавливает фото (full+thumb), создаёт запись очереди и ставит
-     * задачу в WorkManager. Возвращает id задачи.
-     */
-    suspend fun enqueueBackground(context: Context, note: String, photoUris: List<Uri>): String {
-        val dirId = UUID.randomUUID().toString()
-        val dir = File(context.filesDir, "photos/$dirId")
-        dir.mkdirs()
+    private const val TRACKED = "nutrilens.analysis.tracked"
 
-        // AnalysisJobRepository.createJob принимает List<String> (список строк-путей),
-        // поэтому кодируем пару full|thumb строкой с разделителем "|".
-        val photoPaths = photoUris.map { uri ->
-            val processed = ImagePrep.process(context, uri, dir)
-            "${processed.full.absolutePath}|${processed.thumb.absolutePath}"
+    private inline fun <reified W : ListenableWorker> enqueue(context: Context, jobId: String) {
+        val request = OneTimeWorkRequestBuilder<W>()
+            .setInputData(workDataOf("jobId" to jobId))
+            .addTag(TRACKED)
+            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+            .apply {
+                // На Android 8–11 expedited требует ForegroundInfo до вызова doWork.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                }
+            }
+            .build()
+        WorkManager.getInstance(context).enqueueUniqueWork("analysis-$jobId", ExistingWorkPolicy.KEEP, request)
+    }
+
+    /** Восстанавливаем очередь после остановки между записью в Room и постановкой работы. */
+    suspend fun recoverPending(context: Context) = withContext(Dispatchers.IO) {
+        val db = NutriLensDatabase.getInstance(context)
+        recover<MealAnalysisWorker>(context, db.analysisJobDao().active().map { it.id })
+        recover<MealRefinementWorker>(context, db.refinementJobDao().active().map { it.id })
+        recover<ToolJobWorker>(context, db.toolJobDao().active().map { it.id })
+    }
+
+    private inline fun <reified W : ListenableWorker> recover(context: Context, ids: List<String>) {
+        if (ids.isEmpty()) return
+        // Старые версии не связывали UUID WorkManager с id в Room. Не дублируем их работу.
+        val existing = WorkManager.getInstance(context).getWorkInfosByTag(W::class.java.name).get()
+        if (existing.any { !it.state.isFinished && TRACKED !in it.tags }) return
+        ids.forEach { enqueue<W>(context, it) }
+    }
+
+    /** Один снимок формы — одна задача, в порядке выбора фото. */
+    suspend fun enqueueBackground(
+        context: Context,
+        note: String,
+        photos: List<ImagePrep.ProcessedImages>
+    ): String {
+        val paths = photos.map { it.full.absolutePath + "|" + it.thumb.absolutePath }
+        val repo = AnalysisJobRepository(NutriLensDatabase.getInstance(context).analysisJobDao())
+        val job = repo.createJob(note, paths)
+        try {
+            enqueue<MealAnalysisWorker>(context, job.id)
+        } catch (e: Exception) {
+            repo.deleteJob(job.id)
+            throw e
         }
-
-        val jobRepo = AnalysisJobRepository(NutriLensDatabase.getInstance(context).analysisJobDao())
-        // Id записи очереди = id, который получит воркер: createJob генерирует
-        // собственный UUID, поэтому локальный jobId больше не используется.
-        val job = jobRepo.createJob(note, photoPaths)
-
-        WorkManager.getInstance(context).enqueue(analysisWorkRequest(job.id))
         return job.id
     }
 
@@ -53,18 +83,27 @@ object AnalysisScheduler {
      * Фото уже лежат в filesDir и переживают сбой, поэтому пересаживать их не нужно.
      */
     suspend fun retry(context: Context, jobId: String, newNote: String? = null) {
-        val jobRepo = AnalysisJobRepository(NutriLensDatabase.getInstance(context).analysisJobDao())
-        val job = jobRepo.byId(jobId) ?: return
-        if (job.status == "RUNNING") return // уже в работе — не дублируем
-        // Новое описание («это борщ, 300 г») уходит в анализ вместе с теми же фото.
-        jobRepo.requeueForRetry(if (newNote != null) job.copy(note = newNote.trim()) else job)
-        WorkManager.getInstance(context).enqueue(analysisWorkRequest(jobId))
+        val db = NutriLensDatabase.getInstance(context)
+        val repo = AnalysisJobRepository(db.analysisJobDao())
+        val queued = db.withTransaction {
+            val job = repo.byId(jobId)?.takeIf { it.status == "FAILED" } ?: return@withTransaction false
+            repo.requeueForRetry(if (newNote != null) job.copy(note = newNote.trim()) else job)
+            true
+        }
+        if (queued) enqueue<MealAnalysisWorker>(context, jobId)
     }
 
     /** Убрать неудавшийся анализ: удаляем сохранённые фото и запись очереди. */
     suspend fun dismiss(context: Context, job: AnalysisJobEntity) {
-        runCatching {
-            val paths = org.json.JSONArray(job.photoPaths)
+        val db = NutriLensDatabase.getInstance(context)
+        val deleted = db.withTransaction {
+            if (db.analysisJobDao().byId(job.id)?.status != "FAILED") return@withTransaction false
+            db.analysisJobDao().deleteById(job.id)
+            true
+        }
+        if (!deleted) return
+        withContext(Dispatchers.IO) {
+            val paths = runCatching { org.json.JSONArray(job.photoPaths) }.getOrNull() ?: return@withContext
             for (i in 0 until paths.length()) {
                 val element = paths.opt(i)
                 val files = if (element is org.json.JSONObject) {
@@ -75,7 +114,6 @@ object AnalysisScheduler {
                 files.filter { it.isNotBlank() }.forEach { java.io.File(it).delete() }
             }
         }
-        AnalysisJobRepository(NutriLensDatabase.getInstance(context).analysisJobDao()).deleteJob(job.id)
     }
 
     /**
@@ -94,31 +132,13 @@ object AnalysisScheduler {
         )
         dao.upsert(job)
 
-        val request = OneTimeWorkRequestBuilder<MealRefinementWorker>()
-            .setInputData(workDataOf(MealRefinementWorker.EXTRA_JOB_ID to job.id))
-            .setConstraints(
-                Constraints.Builder()
-                    .setRequiredNetworkType(NetworkType.CONNECTED)
-                    .build()
-            )
-            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-            .build()
-        WorkManager.getInstance(context).enqueue(request)
+        enqueue<MealRefinementWorker>(context, job.id)
         return job.id
     }
 
     /** Повтор неудавшегося уточнения по кнопке «Повторить» на карточке сбоя. */
     fun retryRefinement(context: Context, jobId: String) {
-        val request = OneTimeWorkRequestBuilder<MealRefinementWorker>()
-            .setInputData(workDataOf(MealRefinementWorker.EXTRA_JOB_ID to jobId))
-            .setConstraints(
-                Constraints.Builder()
-                    .setRequiredNetworkType(NetworkType.CONNECTED)
-                    .build()
-            )
-            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-            .build()
-        WorkManager.getInstance(context).enqueue(request)
+        enqueue<MealRefinementWorker>(context, jobId)
     }
 
     /**
@@ -134,38 +154,19 @@ object AnalysisScheduler {
         dao.deleteFinishedByKind(kind)
         val jobRepo = ToolJobRepository(dao)
         val job = jobRepo.createJob(kind, inputJson)
-        WorkManager.getInstance(context).enqueue(toolWorkRequest(job.id))
+        enqueue<ToolJobWorker>(context, job.id)
         return job.id
     }
 
     /** Повтор неудавшейся задачи инструмента (кнопка «Повторить»). */
     suspend fun retryTool(context: Context, jobId: String) {
-        val jobRepo = ToolJobRepository(NutriLensDatabase.getInstance(context).toolJobDao())
-        val job = jobRepo.byId(jobId) ?: return
-        if (job.status == "RUNNING") return // уже в работе — не дублируем
-        jobRepo.requeueForRetry(jobId)
-        WorkManager.getInstance(context).enqueue(toolWorkRequest(jobId))
+        val db = NutriLensDatabase.getInstance(context)
+        val repo = ToolJobRepository(db.toolJobDao())
+        val queued = db.withTransaction {
+            if (repo.byId(jobId)?.status != "FAILED") return@withTransaction false
+            repo.requeueForRetry(jobId)
+            true
+        }
+        if (queued) enqueue<ToolJobWorker>(context, jobId)
     }
-
-    private fun toolWorkRequest(jobId: String) =
-        OneTimeWorkRequestBuilder<ToolJobWorker>()
-            .setInputData(workDataOf(ToolJobWorker.EXTRA_JOB_ID to jobId))
-            .setConstraints(
-                Constraints.Builder()
-                    .setRequiredNetworkType(NetworkType.CONNECTED)
-                    .build()
-            )
-            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-            .build()
-
-    private fun analysisWorkRequest(jobId: String) =
-        OneTimeWorkRequestBuilder<MealAnalysisWorker>()
-            .setInputData(workDataOf(MealAnalysisWorker.EXTRA_JOB_ID to jobId))
-            .setConstraints(
-                Constraints.Builder()
-                    .setRequiredNetworkType(NetworkType.CONNECTED)
-                    .build()
-            )
-            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-            .build()
 }

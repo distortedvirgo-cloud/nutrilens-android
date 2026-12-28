@@ -465,9 +465,13 @@ object RecipeAi {
         val protein = nut.n("protein") ?: 0.0
         val fat = nut.n("fat") ?: 0.0
         val carbs = nut.n("carbs") ?: 0.0
-        val fromItems = ingredients.sumOf { it.calories ?: 0.0 } / servings
+        val complete = ingredients.all { it.calories != null && it.calories >= 0.0 }
+        val fromItems = if (complete) ingredients.sumOf { it.calories ?: 0.0 } / servings else 0.0
         if (fromItems > 0 && (calories <= 0 || abs(fromItems - calories) > maxOf(60.0, calories * 0.25))) calories = fromItems
         if (calories <= 0) calories = protein * 4 + fat * 9 + carbs * 4
+        val tips = (j["tips"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.take(300) }
+            .filter { it.isNotBlank() }.take(3).toMutableList()
+        if (!complete) tips.add("Калорийность порции оценочная. Данные есть не для всех ингредиентов.")
         val total = j.n("total_minutes")?.takeIf { it > 0 }?.roundToInt()
             ?: steps.sumOf { it.minutes ?: 0.0 }.roundToInt().takeIf { it > 0 }
         val coverTime = j.n("cover_time_sec")?.takeIf { it >= 0 }
@@ -485,7 +489,7 @@ object RecipeAi {
             ingredients = ingredients,
             steps = steps,
             nutrition = RecipeNutrition(calories.roundToInt().toDouble(), protein.roundToInt().toDouble(), fat.roundToInt().toDouble(), carbs.roundToInt().toDouble()),
-            tips = (j["tips"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.take(300) }.filter { it.isNotBlank() }.take(3),
+            tips = tips,
             source = com.nutrilens.app.data.RecipeSource(kind = src.kind, url = src.url, author = src.author)
         ) to coverTime
     }

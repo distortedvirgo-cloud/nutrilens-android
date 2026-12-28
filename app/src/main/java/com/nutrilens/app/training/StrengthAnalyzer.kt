@@ -123,6 +123,17 @@ object StrengthAnalyzer {
         }
     }
 
+    /** Разминка и чистое кардио не выполняют недельную цель силовых. */
+    fun strengthDates(rows: List<WorkoutCsv.SetRow>, settings: Settings = Settings()): Set<LocalDate> =
+        rows.asSequence()
+            .filter { it.type.working }
+            .filter { row ->
+                val name = canonical(row.exercise, settings)
+                name !in settings.excluded &&
+                    (settings.kindOverrides[name] ?: detectKind(name, listOf(row))) != Kind.CARDIO
+            }
+            .mapTo(sortedSetOf()) { it.date }
+
     /** Примерный максимум на 1 повтор (Эпли). */
     fun estimatedMax(weightKg: Double, reps: Int): Double = weightKg * (1 + reps / 30.0)
 
@@ -144,7 +155,7 @@ object StrengthAnalyzer {
             .filter { it.second !in settings.excluded }
 
         // Возвращение после перерыва: ищем последний разрыв ≥ 3 недель между тренировками.
-        val dates = relevant.map { it.first.date }.distinct().sorted()
+        val dates = strengthDates(relevant.map { it.first }, settings).toList()
         var reEntryStart: LocalDate? = null
         for (i in 1 until dates.size) {
             if (ChronoUnit.DAYS.between(dates[i - 1], dates[i]) >= REENTRY_GAP_DAYS) reEntryStart = dates[i]

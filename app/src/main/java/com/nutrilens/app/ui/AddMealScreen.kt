@@ -138,7 +138,10 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import java.io.File
-import java.io.FileOutputStream
+import com.nutrilens.app.NutriLensApplication
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -175,8 +178,13 @@ class AddMealViewModel(application: Application) : AndroidViewModel(application)
     private val _note = MutableStateFlow("")
     val note: StateFlow<String> = _note.asStateFlow()
 
-    private val _photos = MutableStateFlow<List<Uri>>(emptyList())
-    val photos: StateFlow<List<Uri>> = _photos.asStateFlow()
+    private val app = getApplication<NutriLensApplication>()
+    private val _photos = MutableStateFlow<List<ImagePrep.ProcessedImages>>(emptyList())
+    val photos = _photos.asStateFlow()
+    private val _busy = MutableStateFlow(false)
+    val busy = _busy.asStateFlow()
+    private var submitting = false
+    private var cleared = false
 
     private val _phase = MutableStateFlow<AddMealPhase>(AddMealPhase.Idle)
     val phase: StateFlow<AddMealPhase> = _phase.asStateFlow()
@@ -204,40 +212,56 @@ class AddMealViewModel(application: Application) : AndroidViewModel(application)
         _note.value = value
     }
 
-    fun addPhoto(context: Context, uri: Uri) {
-        if (_photos.value.size >= 10) return
-        viewModelScope.launch(Dispatchers.IO) {
-            val local = try {
-                if (uri.scheme == "file") uri else copyToLocal(context, uri)
+    fun addPhotos(uris: List<Uri>, cameraFile: File? = null) {
+        if (_busy.value || uris.isEmpty()) return
+        val available = 10 - _photos.value.size
+        val selected = uris.take(available)
+        if (selected.isEmpty()) return
+        _busy.value = true
+        _error.value = null
+        val directory = File(app.filesDir, "photos/" + UUID.randomUUID())
+        viewModelScope.launch {
+            try {
+                // Каждый пакет получаем целиком. В случае ошибки форма сохраняет прежний набор.
+                val batch = withContext(Dispatchers.IO) {
+                    selected.map { uri ->
+                        ensureActive()
+                        ImagePrep.process(app, uri, directory)
+                    }
+                }
+                _photos.value = _photos.value + batch
+                if (selected.size < uris.size) _error.value = "Можно добавить до 10 фотографий за раз"
             } catch (e: Exception) {
-                _error.value = "Не удалось открыть файл: $uri"
-                return@launch
-            }
-            if (local !in _photos.value && _photos.value.size < 10) {
-                _photos.value = _photos.value + local
+                app.appScope.launch(Dispatchers.IO) { directory.deleteRecursively() }
+                if (e is CancellationException) throw e
+                _error.value = "Не удалось подготовить фотографии. Выберите их ещё раз."
+            } finally {
+                cameraFile?.let { app.appScope.launch(Dispatchers.IO) { it.delete() } }
+                _busy.value = false
             }
         }
     }
 
-    /**
-     * Копирует выбранное фото в filesDir сразу при выборе: разрешения picker-URI
-     * могут истечь к моменту анализа, а локальный файл читается всегда. Кэш не
-     * используем — система может его вычистить до запуска фонового анализа.
-     */
-    private fun copyToLocal(context: Context, uri: Uri): Uri {
-        val dir = File(context.filesDir, "photos_picked").apply { mkdirs() }
-        val dest = File(dir, "picked_${System.currentTimeMillis()}.jpg")
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            FileOutputStream(dest).use { output ->
-                input.copyTo(output)
-                check(dest.length() > 0) { "пустой файл: $uri" }
+    private fun discard(photos: List<ImagePrep.ProcessedImages>) {
+        app.appScope.launch(Dispatchers.IO) {
+            photos.forEach {
+                it.full.delete()
+                it.thumb.delete()
+                it.full.parentFile?.delete() // Только пустая папка этого пакета.
             }
-        } ?: throw IllegalArgumentException("нет доступа к $uri")
-        return Uri.fromFile(dest)
+        }
     }
 
-    fun removePhoto(uri: Uri) {
-        _photos.value = _photos.value - uri
+    fun removePhoto(photo: ImagePrep.ProcessedImages) {
+        if (_busy.value || photo !in _photos.value) return
+        _photos.value = _photos.value - photo
+        discard(listOf(photo))
+    }
+
+    override fun onCleared() {
+        cleared = true
+        if (!submitting) discard(_photos.value)
+        super.onCleared()
     }
 
     fun clearError() {
@@ -245,20 +269,29 @@ class AddMealViewModel(application: Application) : AndroidViewModel(application)
     }
 
     /** Фоновый анализ через AnalysisScheduler. Экран показывает состояние «отправлено». */
-    fun enqueueBackground(context: Context, onDone: () -> Unit) {
-        if (_photos.value.isEmpty() && _note.value.isBlank()) {
+    fun enqueueBackground() {
+        if (_busy.value || _phase.value != AddMealPhase.Idle) return
+        val photos = _photos.value
+        val note = _note.value
+        if (photos.isEmpty() && note.isBlank()) {
             _error.value = "Опишите блюдо текстом или добавьте фото"
             return
         }
-        viewModelScope.launch {
-            _error.value = null
+        submitting = true
+        _busy.value = true
+        _error.value = null
+        // Нажатие уже принято: уход с экрана не отменяет передачу файлов фоновой задаче.
+        app.appScope.launch {
             try {
-                AnalysisScheduler.enqueueBackground(context, _note.value, _photos.value)
-                _messages.emit("✅ Анализ запущен в фоне — придёт уведомление")
+                AnalysisScheduler.enqueueBackground(app, note, photos)
+                _photos.value = emptyList()
                 _phase.value = AddMealPhase.Sent
             } catch (e: Exception) {
-                _phase.value = AddMealPhase.Idle
+                if (cleared) discard(photos)
                 _error.value = e.message ?: "Не удалось запустить фоновый анализ"
+            } finally {
+                submitting = false
+                _busy.value = false
             }
         }
     }
@@ -376,6 +409,7 @@ fun AddMealScreen(
     val context = LocalContext.current
     val phase by viewModel.phase.collectAsStateWithLifecycle()
     val photos by viewModel.photos.collectAsStateWithLifecycle()
+    val busy by viewModel.busy.collectAsStateWithLifecycle()
     val note by viewModel.note.collectAsStateWithLifecycle()
     val error by viewModel.error.collectAsStateWithLifecycle()
     val favorites by viewModel.favorites.collectAsStateWithLifecycle()
@@ -386,18 +420,19 @@ fun AddMealScreen(
     }
 
     // Камера.
-    var pendingCaptureUri by rememberSaveable { mutableStateOf<Uri?>(null) }
+    var pendingCapturePath by rememberSaveable { mutableStateOf<String?>(null) }
     val cameraLauncher = rememberLauncherForActivityResult(GrantingTakePicture()) { success ->
-        val uri = pendingCaptureUri
-        pendingCaptureUri = null
-        if (success) uri?.let { viewModel.addPhoto(context, it) }
+        val capture = pendingCapturePath?.let { File(it) }
+        pendingCapturePath = null
+        if (capture != null) {
+            if (success) viewModel.addPhotos(listOf(Uri.fromFile(capture)), capture) else capture.delete()
+        }
     }
     fun launchCamera() {
-        val file = File(context.cacheDir, "camera/${System.currentTimeMillis()}.jpg")
-        file.parentFile?.mkdirs()
-        file.createNewFile()
+        val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+        val file = File.createTempFile("capture_", ".jpg", dir)
         val uri = FileProvider.getUriForFile(context, FILE_PROVIDER_AUTHORITY, file)
-        pendingCaptureUri = uri
+        pendingCapturePath = file.absolutePath
         cameraLauncher.launch(uri)
     }
 
@@ -405,8 +440,7 @@ fun AddMealScreen(
     val galleryLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(maxItems = 10)
     ) { uris ->
-        val remaining = (10 - viewModel.photos.value.size).coerceAtLeast(0)
-        uris.take(remaining).forEach { viewModel.addPhoto(context, it) }
+        viewModel.addPhotos(uris)
     }
 
     // Пришли из панели «+» с конкретным действием — сразу открываем камеру,
@@ -456,7 +490,7 @@ when (phase) {
                         onDismiss = { viewModel.dismissFailedJob(it) }
                     )
                 }
-                if (photos.isEmpty() && favorites.isNotEmpty()) {
+                if (!busy && photos.isEmpty() && favorites.isNotEmpty()) {
                     FavoritesRow(
                         favorites = favorites,
                         onPick = { favorite ->
@@ -467,6 +501,7 @@ when (phase) {
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     PhotoSourceTile(
+                        enabled = !busy && photos.size < 10,
                         icon = Icons.Rounded.PhotoCamera,
                         label = "Камера",
                         hint = "Сфотографировать",
@@ -475,6 +510,7 @@ when (phase) {
                         onClick = ::launchCamera
                     )
                     PhotoSourceTile(
+                        enabled = !busy && photos.size < 10,
                         icon = Icons.Rounded.PhotoLibrary,
                         label = "Галерея",
                         hint = "До 10 фото",
@@ -501,10 +537,14 @@ when (phase) {
                     minLines = 2
                 )
                 GlowButton(
-                    text = "Проанализировать",
+                    text = when {
+                        busy -> "Подготовка…"
+                        photos.size > 1 -> "Проанализировать вместе (" + photos.size + " фото)"
+                        else -> "Проанализировать"
+                    },
                     icon = Icons.Rounded.AutoAwesome,
-                    onClick = { viewModel.enqueueBackground(context, onDone) },
-                    enabled = note.isNotBlank() || photos.isNotEmpty(),
+                    onClick = viewModel::enqueueBackground,
+                    enabled = !busy && (note.isNotBlank() || photos.isNotEmpty()),
                     modifier = Modifier.fillMaxWidth().staggeredIn(4)
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -736,6 +776,7 @@ private fun PhotoSourceTile(
     label: String,
     hint: String,
     primary: Boolean,
+    enabled: Boolean,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
@@ -745,6 +786,7 @@ private fun PhotoSourceTile(
     val content = if (primary) c.onBrand else MaterialTheme.colorScheme.onSurface
     Surface(
         onClick = onClick,
+        enabled = enabled,
         interactionSource = interaction,
         shape = shape,
         color = if (primary) Color.Transparent else MaterialTheme.colorScheme.surface,
@@ -1000,13 +1042,13 @@ private fun ScanFrame() {
 }
 
 @Composable
-private fun PhotoPreviewRow(photos: List<Uri>, onRemove: (Uri) -> Unit) {
+private fun PhotoPreviewRow(photos: List<ImagePrep.ProcessedImages>, onRemove: (ImagePrep.ProcessedImages) -> Unit) {
     LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        items(photos, key = { it.toString() }) { uri ->
+        items(photos, key = { it.full.absolutePath }) { photo ->
             val thumbShape = RoundedCornerShape(Radius.Tile)
             Box(Modifier.animateItem()) {
                 AsyncImage(
-                    model = uri,
+                    model = photo.thumb,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
@@ -1015,7 +1057,7 @@ private fun PhotoPreviewRow(photos: List<Uri>, onRemove: (Uri) -> Unit) {
                         .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                 )
                 IconButton(
-                    onClick = { onRemove(uri) },
+                    onClick = { onRemove(photo) },
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .size(32.dp)

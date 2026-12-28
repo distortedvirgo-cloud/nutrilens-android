@@ -5,6 +5,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
+import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -12,8 +13,19 @@ abstract class MealDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     abstract suspend fun insertMeal(meal: MealEntity)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Update
     abstract suspend fun updateMeal(meal: MealEntity)
+
+    @Transaction
+    open suspend fun addWithRelated(meal: MealEntity, images: List<MealImageEntity>, items: List<MealItemEntity>) {
+        insertMeal(meal)
+        if (images.isNotEmpty()) insertImages(images)
+        if (items.isNotEmpty()) insertItems(items)
+    }
+
+    @Transaction
+    @Query("SELECT * FROM meals WHERE date = :date ORDER BY time")
+    abstract fun mealsWithImages(date: String): Flow<List<MealWithImages>>
 
     @Query("SELECT * FROM meals WHERE date = :date ORDER BY time")
     abstract fun mealsByDate(date: String): Flow<List<MealEntity>>
@@ -37,10 +49,10 @@ abstract class MealDao {
     abstract suspend fun insertImages(images: List<MealImageEntity>)
 
     @Query("SELECT * FROM meal_images WHERE mealId = :mealId ORDER BY sortIndex")
-    abstract fun imagesByMeal(mealId: String): Flow<List<MealImageEntity>>
-
-    @Query("SELECT * FROM meal_images WHERE mealId = :mealId ORDER BY sortIndex")
     abstract suspend fun imagesByMealList(mealId: String): List<MealImageEntity>
+
+    @Query("SELECT mealId FROM meal_images WHERE path = :path LIMIT 1")
+    abstract suspend fun mealIdByImagePath(path: String): String?
 
     @Query("DELETE FROM meal_images WHERE mealId = :mealId")
     abstract suspend fun deleteImagesByMeal(mealId: String)
@@ -53,6 +65,12 @@ abstract class MealDao {
 
     @Query("DELETE FROM meal_items WHERE mealId = :mealId")
     abstract suspend fun deleteItemsByMeal(mealId: String)
+
+    @Query("SELECT * FROM meal_images")
+    abstract suspend fun allImages(): List<MealImageEntity>
+
+    @Query("SELECT * FROM meal_items")
+    abstract suspend fun allItems(): List<MealItemEntity>
 
     @Query("SELECT * FROM meals")
     abstract suspend fun allMeals(): List<MealEntity>
@@ -80,6 +98,9 @@ abstract class MealDao {
 
 @Dao
 interface WeightDao {
+    @Query("SELECT * FROM weights WHERE date <= :date ORDER BY date DESC LIMIT 1")
+    suspend fun latestOnOrBefore(date: String): WeightEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(weight: WeightEntity)
 
@@ -98,6 +119,12 @@ interface WeightDao {
 
 @Dao
 interface WaterDao {
+    @Transaction
+    suspend fun add(date: String, deltaMl: Int) {
+        val current = byDate(date)?.ml ?: 0
+        upsert(WaterEntity(date, maxOf(0, current + deltaMl)))
+    }
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(water: WaterEntity)
 
@@ -116,6 +143,12 @@ interface WaterDao {
 
 @Dao
 interface WorkoutDao {
+    @Query("DELETE FROM workouts WHERE fromTrainingImport = 1")
+    suspend fun deleteImported()
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIfAbsent(workout: WorkoutEntity)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(workout: WorkoutEntity)
 
@@ -170,6 +203,13 @@ interface FavoriteDao {
 
 @Dao
 interface SettingsDao {
+    @Transaction
+    suspend fun modify(transform: (SettingsEntity) -> SettingsEntity) {
+        val current = get()
+        val updated = transform(current ?: SettingsEntity())
+        if (updated != current) upsert(updated)
+    }
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(settings: SettingsEntity)
 
@@ -185,6 +225,12 @@ interface SettingsDao {
 
 @Dao
 interface AnalysisJobDao {
+    @Query("SELECT photoPaths FROM analysis_jobs WHERE status = 'FAILED'")
+    suspend fun failedPhotoPaths(): List<String>
+
+    @Query("DELETE FROM analysis_jobs")
+    suspend fun clearForRestore()
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(job: AnalysisJobEntity)
 
@@ -209,6 +255,12 @@ interface AnalysisJobDao {
 
 @Dao
 interface RefinementJobDao {
+    @Query("DELETE FROM refinement_jobs")
+    suspend fun clearForRestore()
+
+    @Query("SELECT * FROM refinement_jobs WHERE status IN ('QUEUED','RUNNING') ORDER BY createdAt")
+    suspend fun active(): List<RefinementJobEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(job: RefinementJobEntity)
 
@@ -234,6 +286,12 @@ interface RefinementJobDao {
 
 @Dao
 interface ToolJobDao {
+    @Query("DELETE FROM tool_jobs")
+    suspend fun clearForRestore()
+
+    @Query("SELECT * FROM tool_jobs WHERE status IN ('QUEUED','RUNNING') ORDER BY createdAt")
+    suspend fun active(): List<ToolJobEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(job: ToolJobEntity)
 

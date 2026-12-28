@@ -1,7 +1,6 @@
 package com.nutrilens.app.ai
 
 import android.util.Base64
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.add
@@ -13,17 +12,11 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
-import okhttp3.Call
-import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
-import java.io.IOException
 import java.util.concurrent.TimeUnit
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
 
 /**
@@ -101,37 +94,10 @@ class GeminiApi(private val apiKey: String) {
         return finalizeMeal(result)
     }
 
-    /**
-     * Выполняет HTTP-запрос через OkHttp в suspend-стиле. Возвращает тело ответа.
-     * При коде != 200 бросает RuntimeException("Gemini HTTP <code>: <тело, первые 300 символов>").
-     */
-    private suspend fun execute(request: Request): String = suspendCancellableCoroutine { cont ->
-        val call = client.newCall(request)
-        cont.invokeOnCancellation { call.cancel() }
-        call.enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                if (cont.isActive) cont.resumeWithException(e)
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                response.use { resp ->
-                    val body = resp.body?.string().orEmpty()
-                    if (resp.isSuccessful) {
-                        cont.resume(body)
-                    } else {
-                        val friendly = if (
-                            body.contains("safety", true) || body.contains("SAFETY") ||
-                            body.contains("blocked", true)
-                        ) {
-                            "Запрос был заблокирован фильтрами безопасности Google Gemini."
-                        } else {
-                            "Gemini HTTP ${resp.code}: ${body.take(300)}"
-                        }
-                        cont.resumeWithException(RuntimeException(friendly))
-                    }
-                }
-            }
-        })
+    private suspend fun execute(request: Request): String {
+        val (status, body) = client.newCall(request).awaitBody()
+        if (status !in 200..299) throw RuntimeException(GeminiTransport.friendlyError(status, body))
+        return body
     }
 
     /** Достаёт текст из candidates[0].content.parts[].text. Пусто — ошибка «Пустой ответ модели». */
@@ -294,36 +260,29 @@ internal fun stripJsonFence(text: String): String {
  * Фикс дрейфа (как в веб-версии): если сумма КБЖУ по items существенно
  * расходится с итоговыми полями верхнего уровня — верим сумме items.
  */
-internal fun fixMealDrift(result: MealAnalysisResult): MealAnalysisResult {
-    if (result.items.isEmpty()) return result
-
-    var sumCalories = 0.0
-    var sumProtein = 0.0
-    var sumFat = 0.0
-    var sumCarbs = 0.0
-    for (item in result.items) {
-        sumCalories += item.calories
-        sumProtein += item.protein
-        sumFat += item.fat
-        sumCarbs += item.carbs
+internal fun fixMealDrift(
+    result: MealAnalysisResult,
+    items: List<AnalyzedItemResult>
+): MealAnalysisResult {
+    if (items.isEmpty()) return result.copy(items = items)
+    // Сумма частичного состава не должна вытеснять готовый итог модели.
+    val sumCalories = items.sumOf { it.calories }
+    val complete = result.items.all {
+        it.calories >= 0.0 || (it.weightG > 0.0 && it.calorieDensity > 0.0) ||
+            (it.protein >= 0.0 && it.fat >= 0.0 && it.carbs >= 0.0)
+    }
+    val drift = complete && sumCalories > 0.0 &&
+        abs(sumCalories - result.calories) > maxOf(30.0, result.calories * 0.10)
+    fun macro(total: Double, value: (AnalyzedItemResult) -> Double): Double {
+        if (total <= 0.0 || (drift && result.items.all { value(it) >= 0.0 })) return items.sumOf(value)
+        return total
     }
 
-    // Модель не вернула итоговые поля верхнего уровня (некоторые reasoning-модели
-    // отдают только items) — достраиваем их из суммы по продуктам.
-    var fixed = result.copy(
-        calories = if (result.calories <= 0.0 && sumCalories > 0.0) sumCalories else result.calories,
-        protein = if (result.protein <= 0.0 && sumProtein > 0.0) sumProtein else result.protein,
-        fat = if (result.fat <= 0.0 && sumFat > 0.0) sumFat else result.fat,
-        carbs = if (result.carbs <= 0.0 && sumCarbs > 0.0) sumCarbs else result.carbs
+    return result.copy(
+        items = items,
+        calories = if (result.calories <= 0.0 || drift) sumCalories else result.calories,
+        protein = macro(result.protein) { it.protein },
+        fat = macro(result.fat) { it.fat },
+        carbs = macro(result.carbs) { it.carbs }
     )
-
-    if (abs(sumCalories - fixed.calories) > maxOf(30.0, fixed.calories * 0.10)) {
-        fixed = fixed.copy(
-            calories = sumCalories,
-            protein = sumProtein,
-            fat = sumFat,
-            carbs = sumCarbs
-        )
-    }
-    return fixed
 }

@@ -121,7 +121,12 @@ class CheckInViewModel(application: Application) : AndroidViewModel(application)
     private val _trainingMessage = MutableStateFlow<String?>(null)
     val trainingMessage: StateFlow<String?> = _trainingMessage.asStateFlow()
 
+    private val _importing = MutableStateFlow(false)
+    val importing = _importing.asStateFlow()
+
     fun importTraining(uri: Uri) {
+        if (_saving.value || _importing.value) return
+        _importing.value = true
         viewModelScope.launch {
             _trainingMessage.value = try {
                 TrainingStore.describe(TrainingStore.importUri(getApplication(), uri))
@@ -129,6 +134,8 @@ class CheckInViewModel(application: Application) : AndroidViewModel(application)
                 e.message
             } catch (e: Exception) {
                 "Не получилось прочитать файл: ${e.message ?: "попробуй ещё раз"}"
+            } finally {
+                _importing.value = false
             }
             _trainingImported.value = TrainingStore.importedAt(getApplication())
         }
@@ -145,7 +152,7 @@ class CheckInViewModel(application: Application) : AndroidViewModel(application)
             val today = LocalDate.now()
             val latest = db.weightDao().latest()
             _lastWeight.value = latest?.weight
-            _todayWeight.value = latest?.takeIf { it.date == today.toString() }?.weight
+            _todayWeight.value = latest?.takeIf { it.date == today.toString() && it.weight in 30.0..300.0 }?.weight
             val lastMeasurement = db.bodyMeasurementDao().latest()
             _todayMeasurement.value = lastMeasurement?.takeIf { it.date == today.toString() }
             val measuredDaysAgo = lastMeasurement?.let { m ->
@@ -164,7 +171,7 @@ class CheckInViewModel(application: Application) : AndroidViewModel(application)
         energy: Int?,
         sleep: Int?
     ) {
-        if (_saving.value) return
+        if (_saving.value || _importing.value) return
         viewModelScope.launch {
             _saving.value = true
             _error.value = null
@@ -271,6 +278,7 @@ fun CheckInSheet(onDismiss: () -> Unit, viewModel: CheckInViewModel = viewModel(
     val error by viewModel.error.collectAsStateWithLifecycle()
     val trainingImported by viewModel.trainingImported.collectAsStateWithLifecycle()
     val trainingMessage by viewModel.trainingMessage.collectAsStateWithLifecycle()
+    val importing by viewModel.importing.collectAsStateWithLifecycle()
     val trainingPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.importTraining(uri)
     }
@@ -347,7 +355,7 @@ fun CheckInSheet(onDismiss: () -> Unit, viewModel: CheckInViewModel = viewModel(
                     onSecondary = onDismiss,
                     primaryText = "Дальше",
                     onPrimary = next,
-                    primaryEnabled = weight != null
+                    primaryEnabled = weight != null && !importing
                 )
             }
             CheckInStep.TAPE -> {
@@ -414,8 +422,8 @@ fun CheckInSheet(onDismiss: () -> Unit, viewModel: CheckInViewModel = viewModel(
                 Spacer(Modifier.height(16.dp))
                 TrainingImportRow(
                     importedAt = trainingImported,
-                    message = trainingMessage,
-                    onPick = { trainingPicker.launch(arrayOf("text/*", "application/csv", "application/octet-stream")) }
+                    message = if (importing) "Загружаю тренировки…" else trainingMessage,
+                    onPick = { if (!saving && !importing) trainingPicker.launch(arrayOf("text/*", "application/csv", "application/octet-stream")) }
                 )
                 error?.let {
                     Spacer(Modifier.height(12.dp))
@@ -446,7 +454,7 @@ fun CheckInSheet(onDismiss: () -> Unit, viewModel: CheckInViewModel = viewModel(
                                 )
                             }
                         },
-                        primaryEnabled = weight != null
+                        primaryEnabled = weight != null && !importing
                     )
                 }
             }

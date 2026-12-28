@@ -53,7 +53,7 @@ fun finalizeMeal(result: MealAnalysisResult): MealAnalysisResult {
     val items = result.items
         .map(::sanitizeItem)
         .filter { it.name.isNotBlank() || it.calories > 0.0 }
-    var fixed = fixMealDrift(result.copy(items = items))
+    var fixed = fixMealDrift(result, items)
 
     // Итоги без продуктов: калорий нет, а БЖУ есть — восстанавливаем по Этуотеру.
     if (fixed.calories <= 0.0) {
@@ -103,3 +103,12 @@ fun isNoFood(result: MealAnalysisResult): Boolean =
 
 /** Сообщение об ошибке «еды нет» — его ловит воркер и не ретраит. */
 const val NO_FOOD_ERROR = "Еда на фото не найдена"
+
+
+/** Один и тот же критерий для нового блюда и уточнения уже записанного. */
+internal fun MealAnalysisResult.requireMeal() {
+    if (items.isEmpty() && calories <= 0.0) {
+        val why = aiThoughts.trim().take(160)
+        throw RuntimeException(if (why.isEmpty()) NO_FOOD_ERROR else "$NO_FOOD_ERROR: $why")
+    }
+}

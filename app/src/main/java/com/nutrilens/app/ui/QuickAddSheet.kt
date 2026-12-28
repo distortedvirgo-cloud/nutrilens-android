@@ -363,7 +363,7 @@ private fun SheetAction(
 @Composable
 fun WeightEntryDialog(onConfirm: (Double) -> Unit, onDismiss: () -> Unit) {
     var input by remember { mutableStateOf("") }
-    val parsed = input.trim().replace(",", ".").toDoubleOrNull()?.takeIf { it in 20.0..400.0 }
+    val parsed = input.trim().replace(",", ".").toDoubleOrNull()?.takeIf { it in 30.0..300.0 }
     NutriDialog(
         onDismiss = onDismiss,
         title = "Записать вес",

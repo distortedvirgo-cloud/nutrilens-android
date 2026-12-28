@@ -1,11 +1,9 @@
 package com.nutrilens.app.data
 
-import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import java.io.File
@@ -19,20 +17,10 @@ class MealRepository(
     private val weightDao: WeightDao,
     private val workoutDao: WorkoutDao
 ) {
-    @OptIn(ExperimentalCoroutinesApi::class)
-    fun observeDayMeals(date: String): Flow<List<MealWithImages>> {
-        return mealDao.mealsByDate(date).flatMapLatest { meals ->
-            if (meals.isEmpty()) {
-                flowOf(emptyList())
-            } else {
-                combine(meals.map { mealDao.imagesByMeal(it.id) }) { arrays ->
-                    meals.mapIndexed { index, meal ->
-                        MealWithImages(meal, arrays[index].toList())
-                    }
-                }
-            }
+    fun observeDayMeals(date: String): Flow<List<MealWithImages>> =
+        mealDao.mealsWithImages(date).map { rows ->
+            rows.map { row -> row.copy(images = row.images.sortedBy { it.sortIndex }) }
         }
-    }
 
     suspend fun getWaterMl(date: String): Int = waterDao.byDate(date)?.ml ?: 0
 
@@ -48,22 +36,22 @@ class MealRepository(
     suspend fun mealsOn(date: String): List<MealEntity> = mealDao.mealsBetween(date, date)
 
     suspend fun addMeal(meal: MealEntity, images: List<MealImageEntity>, items: List<MealItemEntity>) {
-        mealDao.insertMeal(meal)
-        if (images.isNotEmpty()) {
-            mealDao.insertImages(images)
-        }
-        if (items.isNotEmpty()) {
-            mealDao.insertItems(items)
-        }
+        mealDao.addWithRelated(meal, images, items)
     }
 
     suspend fun updateMeal(meal: MealEntity) = mealDao.updateMeal(meal)
 
-    suspend fun deleteMeal(meal: MealEntity, images: List<MealImageEntity>) {
-        images.forEach { image ->
-            runCatching { File(image.path).delete() }
-        }
+    suspend fun deleteMeal(
+        meal: MealEntity,
+        images: List<MealImageEntity>,
+        deferFileDeletion: Boolean = false
+    ) {
         mealDao.deleteMealWithRelated(meal.id)
+        if (!deferFileDeletion) deleteImageFiles(images)
+    }
+
+    suspend fun deleteImageFiles(images: List<MealImageEntity>) = withContext(Dispatchers.IO) {
+        images.forEach { image -> runCatching { File(image.path).delete() } }
     }
 
     suspend fun itemsForMeal(mealId: String) = mealDao.itemsByMeal(mealId)
@@ -75,19 +63,19 @@ class SettingsRepository(private val settingsDao: SettingsDao) {
     suspend fun get(): SettingsEntity = settingsDao.get() ?: SettingsEntity()
 
     suspend fun update(transform: (SettingsEntity) -> SettingsEntity) {
-        settingsDao.upsert(transform(get()))
+        settingsDao.modify(transform)
     }
 }
 
 class WaterRepository(private val waterDao: WaterDao) {
     suspend fun addWater(date: String, deltaMl: Int) {
-        val current = waterDao.byDate(date)?.ml ?: 0
-        waterDao.upsert(WaterEntity(date, maxOf(0, current + deltaMl)))
+        waterDao.add(date, deltaMl)
     }
 }
 
 class WeightRepository(private val weightDao: WeightDao) {
     suspend fun addWeight(date: String, weight: Double) {
+        require(weight in 30.0..300.0) { "Вес должен быть от 30 до 300 кг" }
         weightDao.upsert(WeightEntity(date, weight))
     }
 
@@ -105,7 +93,7 @@ class AnalysisJobRepository(private val jobDao: AnalysisJobDao) {
             status = "QUEUED",
             note = note,
             photoPaths = pathsJson,
-            createdAt = System.currentTimeMillis()
+            localDateTime = java.time.LocalDateTime.now().toString()
         )
         jobDao.upsert(job)
         return job

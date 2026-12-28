@@ -47,19 +47,11 @@ fun getDayTotals(meals: List<MealEntity>): DayTotals {
 
 /** Серия дней подряд с записями (как на дашборде, считаем независимо). */
 fun calcStreak(dates: Set<String>, now: LocalDate): Int {
-    if (dates.isEmpty()) return 0
     var streak = 0
-    var check = now
-    if (dates.contains(check.toString())) {
+    var check = if (now.toString() in dates) now else now.minusDays(1)
+    while (check.toString() in dates) {
         streak++
-    } else {
         check = check.minusDays(1)
-        if (!dates.contains(check.toString())) return 0
-    }
-    while (true) {
-        check = check.minusDays(1)
-        if (dates.contains(check.toString())) streak++
-        else break
     }
     return streak
 }
@@ -79,7 +71,7 @@ fun greeting(hour: Int): Greeting {
  * Если вес неизвестен — типовые 2000 мл.
  */
 fun waterNormaMl(weightKg: Double?, workout: Boolean): Int {
-    val base = if (weightKg != null) Math.round(weightKg * 35 / 50.0).toInt() * 50 else 2000
+    val base = if (weightKg != null && weightKg.isFinite() && weightKg > 0) Math.round(weightKg * 35 / 50.0).toInt() * 50 else 2000
     return if (workout) base + 500 else base
 }
 
@@ -102,7 +94,9 @@ fun effectiveMacroGoals(
         else Math.round(dailyGoal * 0.3 / 4).toDouble()
     }
     val fat = goalOr(fatGoal) { Math.round(dailyGoal * 0.3 / 9).toDouble() }
-    val carbs = goalOr(carbsGoal) { Math.round(dailyGoal * 0.4 / 4).toDouble() }
+    val carbs = goalOr(carbsGoal) {
+        Math.round((dailyGoal - protein * 4 - fat * 9) / 4).coerceAtLeast(0).toDouble()
+    }
     return MacroGoals(protein, fat, carbs)
 }
 
@@ -140,10 +134,10 @@ fun effectiveMacroGoals(settings: SettingsEntity, weightKg: Double?, fatPercent:
             carbs = settings.planCarbs ?: 0.0
         )
     }
-    val base = effectiveMacroGoals(
-        settings.proteinGoal, settings.fatGoal, settings.carbsGoal, settings.effectiveDailyGoal, weightKg
+    return effectiveMacroGoals(
+        fatGoalProtein(settings, weightKg, fatPercent) ?: settings.proteinGoal,
+        settings.fatGoal, settings.carbsGoal, settings.effectiveDailyGoal, weightKg
     )
-    return fatGoalProtein(settings, weightKg, fatPercent)?.let { base.copy(protein = it) } ?: base
 }
 
 /** Белок цели по жиру, если она включена и вес известен; иначе null. */

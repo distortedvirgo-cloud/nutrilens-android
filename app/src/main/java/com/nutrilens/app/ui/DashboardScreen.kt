@@ -80,6 +80,8 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -176,6 +178,10 @@ import com.nutrilens.app.insights.nextMealFocus
 import com.nutrilens.app.insights.waterNormaMl
 import com.nutrilens.app.ui.theme.macroPalette
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.combine
+import com.nutrilens.app.data.QuickActions
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -260,7 +266,10 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch { AnalysisScheduler.dismiss(getApplication(), job) }
     }
 
-    private val _selectedDate = MutableStateFlow(LocalDate.now())
+    private val today = MutableStateFlow(LocalDate.now())
+    private var followsToday = true
+    private var initialDateApplied = false
+    private val _selectedDate = MutableStateFlow(today.value)
     val selectedDate: StateFlow<LocalDate> = _selectedDate.asStateFlow()
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -292,111 +301,92 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     private val _streak = MutableStateFlow(0)
     val streak: StateFlow<Int> = _streak.asStateFlow()
 
-    private val _hasAnyMeals = MutableStateFlow(false)
-    val hasAnyMeals: StateFlow<Boolean> = _hasAnyMeals.asStateFlow()
-
     /** Шаги и «поспал 8 часов» выбранного дня — живой поток из БД (шаги пишет StepsSync). */
     @OptIn(ExperimentalCoroutinesApi::class)
     val dayActivity: StateFlow<DayActivityEntity?> = _selectedDate
         .flatMapLatest { date -> dayActivityRepository.observe(date.toString()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
-    /** Режим «Сжигание жира»: оценка каждого дня недели выбранной даты — цвет полосы недели. */
-    private val _weekScores = MutableStateFlow<Map<LocalDate, WeekDayScore>>(emptyMap())
-    val weekScores: StateFlow<Map<LocalDate, WeekDayScore>> = _weekScores.asStateFlow()
+    data class Week(
+        val calories: Map<LocalDate, Double> = emptyMap(),
+        val scores: Map<LocalDate, WeekDayScore> = emptyMap()
+    )
 
-    /** Калории по дням недели выбранной даты (Пн–Вс) — для полосы недели. */
-    private val _weekKcal = MutableStateFlow<Map<LocalDate, Double>>(emptyMap())
-    val weekKcal: StateFlow<Map<LocalDate, Double>> = _weekKcal.asStateFlow()
+    private val _week = MutableStateFlow(Week())
+    val week = _week.asStateFlow()
 
-    private suspend fun reloadSnapshot(date: LocalDate) {
-        val day = date.toString()
-        _waterMl.value = mealRepository.getWaterMl(day)
-        _workoutDone.value = mealRepository.getWorkoutDone(day)
-        _lastWeight.value = mealRepository.getLatestWeight()
-        _daysSinceLastWeight.value = weightRepository.daysSinceLastWeight()
-        _fatPercent.value = database.latestFatPercent()
-        val dates = mealRepository.allMealDates().toSet()
-        _streak.value = calcStreak(dates, date)
-        _hasAnyMeals.value = dates.isNotEmpty()
-        reloadWeek(date)
-    }
-
-    private suspend fun reloadWeek(date: LocalDate) {
-        val monday = date.with(java.time.temporal.TemporalAdjusters.previousOrSame(java.time.DayOfWeek.MONDAY))
+    private suspend fun loadWeek(monday: LocalDate): Week {
         val sunday = monday.plusDays(6)
-        val meals = database.mealDao().mealsBetween(monday.toString(), sunday.toString())
-        _weekKcal.value = meals.groupBy { LocalDate.parse(it.date) }
-            .mapValues { (_, list) -> list.sumOf { it.calories } }
-        reloadWeekScores(monday, sunday)
-    }
-
-    /** Оценки дней недели — только в режиме «Сжигание жира». Сбой — просто без цвета. */
-    private suspend fun reloadWeekScores(monday: LocalDate, sunday: LocalDate) {
-        val settings = settingsRepository.get()
-        if (settings.targetFatPercent == null) {
-            _weekScores.value = emptyMap()
-            return
+        val currentSettings = settingsRepository.get()
+        if (currentSettings.targetFatPercent == null) {
+            val meals = database.mealDao().mealsBetween(monday.toString(), sunday.toString())
+            return Week(meals.groupBy { LocalDate.parse(it.date) }
+                .mapValues { (_, list) -> list.sumOf { it.calories } })
         }
-        _weekScores.value = try {
-            val plan = database.scorePlan(settings)
-            database.scoreDays(monday, sunday).associate { d ->
+        val plan = database.scorePlan(currentSettings)
+        val days = database.scoreDays(monday, sunday)
+        return Week(
+            calories = days.associate { it.date to it.kcal },
+            scores = days.associate { d ->
                 d.date to WeekDayScore(
                     DayScore.compute(d, plan.calories, plan.protein, plan.stepGoal).total,
                     DayScore.dayLevel(d, plan.calories, plan.protein, plan.stepGoal)
                 )
             }
-        } catch (e: Exception) {
-            emptyMap()
-        }
+        )
     }
 
     init {
         viewModelScope.launch {
-            _selectedDate.collectLatest { date ->
-                // Открыли «Сегодня» — свежие шаги с датчика / Health Connect (если шаги включены).
-                if (date == LocalDate.now()) StepsSync.refreshAsync(getApplication())
-                reloadSnapshot(date)
-            }
-        }
-        // Режим «Сжигание жира»: план считается при открытии «Сегодня», если его ещё нет,
-        // и сразу при включении режима или смене цели — первое значение потока и есть старт.
-        // Недельная правка — только на чек-ине.
-        viewModelScope.launch {
-            settingsRepository.observe()
-                .map { it.targetFatPercent }
-                .distinctUntilChanged()
-                .collect { target ->
-                    if (target != null) {
-                        FatBurnPlanSync.ensureFresh(getApplication())
-                        // Запись активности на сегодня: день «из 3.23», он считается по оценке дня.
-                        runCatching { dayActivityRepository.ensureDay(LocalDate.now().toString()) }
-                    }
-                    reloadWeek(_selectedDate.value)
+            combine(_selectedDate, database.observeChanges("water", "workouts")) { date, _ -> date }
+                .collectLatest { date ->
+                    _waterMl.value = mealRepository.getWaterMl(date.toString())
+                    _workoutDone.value = mealRepository.getWorkoutDone(date.toString())
                 }
         }
-        // Шаги/сон дня поменялись — перекрасить полосу недели.
         viewModelScope.launch {
-            dayActivity.collect { reloadWeek(_selectedDate.value) }
+            combine(today, database.observeChanges("weights", "body_measurements")) { _, _ -> Unit }
+                .collectLatest {
+                    _lastWeight.value = mealRepository.getLatestWeight()
+                    _daysSinceLastWeight.value = weightRepository.daysSinceLastWeight()
+                    _fatPercent.value = database.latestFatPercent()
+                }
         }
-        // Вода/вес/тренировка из панели «+» или виджета — перечитываем снимок.
         viewModelScope.launch {
-            com.nutrilens.app.data.DataEvents.changed.collect { reloadSnapshot(_selectedDate.value) }
+            combine(_selectedDate, database.observeChanges("meals")) { date, _ -> date }
+                .collectLatest { date -> _streak.value = calcStreak(mealRepository.allMealDates().toSet(), date) }
         }
-        // Блюда дня поменялись (анализ, удаление) — пересчитываем неделю.
         viewModelScope.launch {
-            meals.collect { reloadWeek(_selectedDate.value) }
+            val monday = _selectedDate.map { it.minusDays(it.dayOfWeek.value - 1L) }.distinctUntilChanged()
+            val changes = database.observeChanges(
+                "meals", "day_activity", "workouts", "weights", "body_measurements", "settings"
+            )
+            combine(monday, changes) { date, _ -> date }.collectLatest { _week.value = loadWeek(it) }
+        }
+        viewModelScope.launch {
+            combine(today, settingsRepository.observe().map { it.targetFatPercent }.distinctUntilChanged()) { date, target ->
+                date to target
+            }.collectLatest { (date, target) ->
+                if (target != null) {
+                    FatBurnPlanSync.ensureFresh(getApplication())
+                    dayActivityRepository.ensureDay(date.toString())
+                }
+            }
+        }
+    }
+
+    fun onDayChanged(date: LocalDate, initialDate: String?) {
+        today.value = date
+        if (!initialDateApplied) {
+            initialDateApplied = true
+            selectDay(initialDate?.let { runCatching { LocalDate.parse(it) }.getOrNull() } ?: date)
+        } else if (followsToday) {
+            _selectedDate.value = date
         }
     }
 
     fun toggleWorkout() {
-        viewModelScope.launch {
-            val today = LocalDate.now().toString()
-            val next = !_workoutDone.value
-            mealRepository.setWorkoutDone(today, next)
-            _workoutDone.value = next
-            reloadWeek(_selectedDate.value)
-        }
+        viewModelScope.launch { QuickActions.toggleWorkout(getApplication()) }
     }
 
     /** «Поспал 8 часов?» про прошлую ночь — на сегодняшнюю дату; null — снять ответ. */
@@ -414,48 +404,59 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun selectDay(date: LocalDate) {
+        followsToday = date == today.value
         _selectedDate.value = date
     }
 
-    fun shiftDay(offset: Long) {
-        _selectedDate.value = _selectedDate.value.plusDays(offset)
-    }
+    fun goToday() = selectDay(LocalDate.now())
 
-    fun goToday() {
-        _selectedDate.value = LocalDate.now()
-    }
-
-    fun addWater() {
+    fun addWater(date: LocalDate) {
         viewModelScope.launch {
-            waterRepository.addWater(LocalDate.now().toString(), 250)
-            _waterMl.value = mealRepository.getWaterMl(_selectedDate.value.toString())
+            if (date == LocalDate.now()) {
+                QuickActions.addWater(getApplication(), 250)
+            } else {
+                waterRepository.addWater(date.toString(), 250)
+                com.nutrilens.app.data.DataEvents.notifyChanged()
+                com.nutrilens.app.widget.WidgetUpdater.refresh(getApplication())
+            }
         }
     }
 
     fun updateWeight(weight: Double) {
         viewModelScope.launch {
-            weightRepository.addWeight(LocalDate.now().toString(), weight)
-            refreshWeightState()
-            // Первый вес в режиме — план можно посчитать (дальше он меняется только на чек-ине).
+            QuickActions.setWeight(getApplication(), weight)
             FatBurnPlanSync.ensureFresh(getApplication())
         }
     }
 
-    fun deleteMeal(meal: MealWithImages) {
+    fun deleteMeal(meal: MealWithImages, snackbar: SnackbarHostState) {
         viewModelScope.launch {
-            mealRepository.deleteMeal(meal.meal, meal.images)
-            com.nutrilens.app.widget.WidgetUpdater.refresh(getApplication())
-            com.nutrilens.app.leaderboard.LeaderboardSync.pushAsync(getApplication())
+            val items = mealRepository.itemsForMeal(meal.meal.id)
+            mealRepository.deleteMeal(meal.meal, meal.images, deferFileDeletion = true)
+            var restore = false
+            try {
+                notifyMealChanged()
+                restore = snackbar.showSnackbar(
+                    message = "Запись удалена",
+                    actionLabel = "Вернуть",
+                    duration = androidx.compose.material3.SnackbarDuration.Long
+                ) == SnackbarResult.ActionPerformed
+            } finally {
+                withContext(NonCancellable) {
+                    if (restore) {
+                        mealRepository.addMeal(meal.meal, meal.images, items)
+                        notifyMealChanged()
+                    } else {
+                        mealRepository.deleteImageFiles(meal.images)
+                    }
+                }
+            }
         }
     }
 
-    /** Восстановление после удаления (кнопка «Вернуть» в снекбаре). */
-    fun restoreMeal(meal: MealWithImages, items: List<MealItemEntity>) {
-        viewModelScope.launch {
-            mealRepository.addMeal(meal.meal, meal.images, items)
-            com.nutrilens.app.widget.WidgetUpdater.refresh(getApplication())
-            com.nutrilens.app.leaderboard.LeaderboardSync.pushAsync(getApplication())
-        }
+    private fun notifyMealChanged() {
+        com.nutrilens.app.widget.WidgetUpdater.refresh(getApplication())
+        com.nutrilens.app.leaderboard.LeaderboardSync.pushAsync(getApplication())
     }
 
     fun addFavorite(meal: MealEntity) {
@@ -467,8 +468,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     fun updateMeal(updated: MealEntity) {
         viewModelScope.launch {
             mealRepository.updateMeal(updated)
-            com.nutrilens.app.widget.WidgetUpdater.refresh(getApplication())
-            com.nutrilens.app.leaderboard.LeaderboardSync.pushAsync(getApplication())
+            notifyMealChanged()
         }
     }
 
@@ -479,11 +479,6 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     suspend fun itemsForMeal(mealId: String): List<MealItemEntity> =
         mealRepository.itemsForMeal(mealId)
-
-    private suspend fun refreshWeightState() {
-        _lastWeight.value = mealRepository.getLatestWeight()
-        _daysSinceLastWeight.value = weightRepository.daysSinceLastWeight()
-    }
 }
 
 @Composable
@@ -513,8 +508,7 @@ fun DashboardScreen(
     val daysSince by viewModel.daysSinceLastWeight.collectAsStateWithLifecycle()
     val workoutDone by viewModel.workoutDone.collectAsStateWithLifecycle()
     val streak by viewModel.streak.collectAsStateWithLifecycle()
-    val weekKcal by viewModel.weekKcal.collectAsStateWithLifecycle()
-    val weekScores by viewModel.weekScores.collectAsStateWithLifecycle()
+    val week by viewModel.week.collectAsStateWithLifecycle()
     val dayActivity by viewModel.dayActivity.collectAsStateWithLifecycle()
     var showStepsEntry by remember { mutableStateOf(false) }
     val view = LocalView.current
@@ -540,11 +534,7 @@ fun DashboardScreen(
             runCatching { com.nutrilens.app.data.CycleStore.shouldAsk(appContext, settings) }.getOrDefault(false)
     }
 
-    LaunchedEffect(Unit) {
-        val date = initialDate?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
-            ?: LocalDate.now()
-        viewModel.selectDay(date)
-    }
+    ObserveCurrentDay { viewModel.onDayChanged(it, initialDate) }
 
     var detailsMealId by remember { mutableStateOf<String?>(null) }
     var detailItems by remember { mutableStateOf<List<MealItemEntity>>(emptyList()) }
@@ -595,10 +585,10 @@ fun DashboardScreen(
             Box(Modifier.introIn(1, introDone)) {
                 WeekStrip(
                     selected = selectedDate,
-                    weekKcal = weekKcal,
+                    weekKcal = week.calories,
                     goal = settings.effectiveDailyGoal,
                     onSelect = viewModel::selectDay,
-                    scores = if (settings.targetFatPercent != null) weekScores else emptyMap()
+                    scores = if (settings.targetFatPercent != null) week.scores else emptyMap()
                 )
             }
         }
@@ -663,6 +653,9 @@ fun DashboardScreen(
             } else if (program != null) {
                 item(key = "program-phase") {
                     Box(Modifier.introIn(2, introDone)) { ProgramPhaseCard(settings = settings) }
+                }
+                item(key = "program-pause") {
+                    ProgramPauseBlock(settings, onPause = programViewModel::pause, onResume = programViewModel::resume)
                 }
             }
         }
@@ -770,7 +763,7 @@ fun DashboardScreen(
                     daysSinceWeight = daysSince,
                     onAddWater = {
                         view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                        viewModel.addWater()
+                        viewModel.addWater(selectedDate)
                     },
                     onWeigh = { showWeightDialog = true }
                 )
@@ -888,17 +881,7 @@ fun DashboardScreen(
             destructive = true,
             onConfirm = {
                 deleteTarget = null
-                scope.launch {
-                    val items = viewModel.itemsForMeal(meal.meal.id)
-                    viewModel.deleteMeal(meal)
-                    val result = snackbarHostState.showSnackbar(
-                        message = "Запись удалена",
-                        actionLabel = "Вернуть"
-                    )
-                    if (result == SnackbarResult.ActionPerformed) {
-                        viewModel.restoreMeal(meal, items)
-                    }
-                }
+                viewModel.deleteMeal(meal, snackbarHostState)
             }
         )
     }
@@ -927,8 +910,11 @@ fun DashboardScreen(
     }
 
     if (showWeightDialog) {
-        WeightDialog(
-            onConfirm = { weight -> viewModel.updateWeight(weight) },
+        WeightEntryDialog(
+            onConfirm = { weight ->
+                viewModel.updateWeight(weight)
+                showWeightDialog = false
+            },
             onDismiss = { showWeightDialog = false }
         )
     }
@@ -1640,23 +1626,38 @@ private fun MealDetailsDialog(
     // позже правки перестают быть точными (а фото могут быть уже не актуальны).
     val canCorrect = (m.date == LocalDate.now().toString() ||
         m.date == LocalDate.now().minusDays(1).toString()) && !refining
-    val photo = meal.images.firstOrNull { it.kind == "FULL" }
-        ?: meal.images.firstOrNull { it.kind == "THUMB" }
+    val photos = remember(meal.images) {
+        meal.images.groupBy { it.sortIndex }.toSortedMap().values.mapNotNull { variants ->
+            variants.firstOrNull { it.kind == "FULL" } ?: variants.firstOrNull { it.kind == "THUMB" }
+        }
+    }
     var favoriteAdded by remember(m.id) { mutableStateOf(isFavorite) }
 
     NutriSheet(onDismiss = onClose) {
         run {
-            if (photo != null) {
-                AsyncImage(
-                    model = File(photo.path),
-                    contentDescription = m.name,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(220.dp)
+            if (photos.isNotEmpty()) {
+                val pager = rememberPagerState(pageCount = { photos.size })
+                HorizontalPager(
+                    state = pager,
+                    modifier = Modifier.fillMaxWidth().height(220.dp)
                         .clip(RoundedCornerShape(Radius.Card))
                         .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                )
+                ) { index ->
+                    AsyncImage(
+                        model = File(photos[index].path),
+                        contentDescription = "${m.name}, фото ${index + 1} из ${photos.size}",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+                if (photos.size > 1) {
+                    Text(
+                        "Фото ${pager.currentPage + 1} из ${photos.size} · листайте в сторону",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 6.dp)
+                    )
+                }
                 Spacer(Modifier.height(16.dp))
             }
             Text(
@@ -1828,10 +1829,12 @@ private fun MealEditDialog(
     var fat by remember(meal.id) { mutableStateOf(fmt(meal.fat)) }
     var carbs by remember(meal.id) { mutableStateOf(fmt(meal.carbs)) }
 
-    val caloriesValue = calories.trim().replace(",", ".").toDoubleOrNull()
-    val proteinValue = protein.trim().replace(",", ".").toDoubleOrNull()
-    val fatValue = fat.trim().replace(",", ".").toDoubleOrNull()
-    val carbsValue = carbs.trim().replace(",", ".").toDoubleOrNull()
+    fun nutrient(text: String) = text.trim().replace(',', '.').toDoubleOrNull()
+        ?.takeIf { it.isFinite() && it >= 0.0 }
+    val caloriesValue = nutrient(calories)
+    val proteinValue = nutrient(protein)
+    val fatValue = nutrient(fat)
+    val carbsValue = nutrient(carbs)
     val canSave = name.isNotBlank() && caloriesValue != null &&
         proteinValue != null && fatValue != null && carbsValue != null
 
@@ -1882,36 +1885,6 @@ private fun MealEditDialog(
         }
     }
 }
-
-// ---------- Диалог веса ----------
-
-@Composable
-private fun WeightDialog(onConfirm: (Double) -> Unit, onDismiss: () -> Unit) {
-    var input by remember { mutableStateOf("") }
-    val parsed = input.trim().replace(",", ".").toDoubleOrNull()
-    NutriDialog(
-        onDismiss = onDismiss,
-        title = "Записать вес",
-        confirmText = "Сохранить",
-        confirmEnabled = parsed != null,
-        onConfirm = {
-            parsed?.let(onConfirm)
-            onDismiss()
-        }
-    ) {
-        NutriTextField(
-            value = input,
-            onValueChange = { input = it },
-            label = "Вес",
-            suffix = "кг",
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-            modifier = Modifier.fillMaxWidth()
-        )
-    }
-}
-
-// ---------- Заглушка пустого дня ----------
 
 /** Ступенчатое появление только во время первого показа экрана. */
 @Composable
@@ -2214,6 +2187,14 @@ private fun HeroSummary(
                         MacroBar("Жиры", meals.sumOf { it.meal.fat }, goals.fat, palette.fat)
                         MacroBar("Углеводы", meals.sumOf { it.meal.carbs }, goals.carbs, palette.carbs)
                     }
+                }
+                if (settings.targetFatPercent == null && goals.protein * 4 + goals.fat * 9 + goals.carbs * 4 > goal + 2) {
+                    Text(
+                        "Цели по БЖУ превышают дневную норму калорий. Проверьте их в профиле.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(start = 18.dp, end = 18.dp, bottom = 16.dp)
+                    )
                 }
                 if (proteinFocus) {
                     ProteinFocus(

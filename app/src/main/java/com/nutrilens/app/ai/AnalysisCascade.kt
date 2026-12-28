@@ -5,6 +5,11 @@ import com.nutrilens.app.data.SettingsEntity
 import com.nutrilens.app.data.aiProvider
 import kotlinx.coroutines.CancellationException
 
+/** Отмена и ошибки ключа, оплаты или доступа относятся ко всем моделям аккаунта. */
+internal fun Exception.checkNanoFallback() {
+    if (this is CancellationException || this is NanoGptHttpException && statusCode in 401..403) throw this
+}
+
 /** Старшая модель: полный разбор сложных блюд, фолбэк и все вызовы advanced. */
 const val NANO_MODEL_SENIOR = "google/gemini-3.8-flash"
 
@@ -51,12 +56,11 @@ suspend fun analyzeMealCascade(
     suspend fun juniorThenSenior(): MealAnalysisResult {
         val junior = try {
             nano(NANO_MODEL_JUNIOR)
-        } catch (e: CancellationException) {
-            throw e
         } catch (e: Exception) {
+            e.checkNanoFallback()
             null
         }
-        return junior?.takeIf { it.items.isNotEmpty() || it.calories > 0.0 }
+        return junior?.takeIf { isNoFood(it) || it.items.isNotEmpty() || it.calories > 0.0 }
             ?: nano(NANO_MODEL_SENIOR)
     }
 
@@ -118,6 +122,7 @@ private suspend fun estimateComplexity(
     )
     mealJson.decodeFromString<ComplexityVerdict>(text).complexity.coerceIn(1, 10)
 } catch (e: Exception) {
+    e.checkNanoFallback()
     null
 }
 
@@ -148,12 +153,13 @@ suspend fun chatWithCascade(
         settings.aiProvider == "nanogpt" -> {
             if (!hasNano) throw RuntimeException(NO_NANO_KEY_ERROR)
             // Младшая модель первой, старшая — фолбэк.
-            try {
-                val junior = nano(NANO_MODEL_JUNIOR)
-                if (junior.isNotBlank()) junior else nano(NANO_MODEL_SENIOR)
+            val junior = try {
+                nano(NANO_MODEL_JUNIOR)
             } catch (e: Exception) {
-                nano(NANO_MODEL_SENIOR)
+                e.checkNanoFallback()
+                null
             }
+            junior?.takeIf { it.isNotBlank() } ?: nano(NANO_MODEL_SENIOR)
         }
         hasGemini -> gemini()
         else -> throw RuntimeException(NO_GEMINI_KEY_ERROR)

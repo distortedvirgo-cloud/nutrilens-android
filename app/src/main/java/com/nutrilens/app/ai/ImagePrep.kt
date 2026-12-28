@@ -10,6 +10,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.util.UUID
 
 /**
  * Подготовка фото еды к анализу. Порт prepareImage из веб-версии
@@ -25,7 +26,7 @@ object ImagePrep {
     private const val THUMB_MAX_DIMENSION = 256
 
     fun process(context: Context, uri: Uri, destDir: File): ProcessedImages {
-        val timestamp = System.currentTimeMillis()
+        val id = UUID.randomUUID()
 
         val orientation = readExifOrientation(context, uri)
 
@@ -47,8 +48,8 @@ object ImagePrep {
             destDir.mkdirs()
         }
 
-        val fullFile = File(destDir, "full_${timestamp}.jpg")
-        val thumbFile = File(destDir, "thumb_${timestamp}.jpg")
+        val fullFile = File(destDir, "full_${id}.jpg")
+        val thumbFile = File(destDir, "thumb_${id}.jpg")
 
         writeJpeg(full, fullFile, 85)
         writeJpeg(thumb, thumbFile, 60)
@@ -137,7 +138,7 @@ object ImagePrep {
             w = Math.round(w * max.toDouble() / h).toInt()
             h = max
         }
-        return w to h
+        return w.coerceAtLeast(1) to h.coerceAtLeast(1)
     }
 
     /**
@@ -166,7 +167,7 @@ object ImagePrep {
 
     private fun writeJpeg(bitmap: Bitmap, file: File, quality: Int) {
         FileOutputStream(file).use { out ->
-            bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
+            check(bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)) { "Не удалось записать фотографию" }
         }
     }
 }

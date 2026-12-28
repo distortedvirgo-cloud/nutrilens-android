@@ -50,10 +50,16 @@ import androidx.lifecycle.viewModelScope
 import com.nutrilens.app.ai.GeminiTools
 import com.nutrilens.app.data.NutriLensDatabase
 import com.nutrilens.app.data.SettingsRepository
-import com.nutrilens.app.data.WeightEntity
 import com.nutrilens.app.data.latestFatPercent
 import com.nutrilens.app.insights.FatBurnPlanner
 import com.nutrilens.app.insights.Trend
+import com.nutrilens.app.insights.calcStreak
+import com.nutrilens.app.insights.waterNormaMl
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.withContext
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.EmojiEvents
@@ -92,7 +98,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.YearMonth
@@ -116,11 +121,11 @@ data class ReportState(
     val period: Int = 7,
     val days: List<DayStat> = emptyList(),
     val monthly: List<DayStat> = emptyList(),
-    val weights: List<WeightEntity> = emptyList(),
     /** Сглаженный тренд веса за период (посчитан по истории подлиннее, чтобы «разогреться»). */
     val weightTrend: List<Trend.Point> = emptyList(),
     /** Темп по тренду, % веса в неделю (плюс — худеешь); null — мало взвешиваний. */
     val weeklyLossPercent: Double? = null,
+    val hasWater: Boolean = false,
     val waterAvgMl: Int = 0,
     val waterNormMl: Int = 0,
     val goal: Double = 2000.0,
@@ -138,6 +143,7 @@ class ReportViewModel(application: Application) : AndroidViewModel(application) 
     private val db = NutriLensDatabase.getInstance(application)
     private val settingsRepo = SettingsRepository(db.settingsDao())
     private val periodDays = MutableStateFlow(7)
+    private val today = MutableStateFlow(LocalDate.now())
     val period: StateFlow<Int> = periodDays.asStateFlow()
 
     private val _state = MutableStateFlow(ReportState())
@@ -154,11 +160,22 @@ class ReportViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         viewModelScope.launch {
-            combine(periodDays, settingsRepo.observe()) { p, s -> p to s }
-                .mapLatest { (p, s) -> load(p, s.effectiveDailyGoal, s.proteinGoal) }
-                .collect { _state.value = it }
+            val changes = db.observeChanges("meals", "weights", "water", "workouts")
+            val goals = settingsRepo.observe().map { it.effectiveDailyGoal }.distinctUntilChanged()
+            combine(periodDays, today, goals, changes) { period, date, goal, _ ->
+                Triple(period, date, goal)
+            }.collectLatest { (period, date, goal) ->
+                val report = withContext(Dispatchers.Default) { load(period, date, goal) }
+                if (_state.value.recentData != report.recentData || _state.value.goal != goal) {
+                    _aiText.value = null
+                    _aiError.value = null
+                }
+                _state.value = report
+            }
         }
     }
+
+    fun onDayChanged(date: LocalDate) { today.value = date }
 
     fun setPeriod(days: Int) {
         periodDays.value = days
@@ -182,12 +199,15 @@ class ReportViewModel(application: Application) : AndroidViewModel(application) 
             _aiError.value = null
             try {
                 val goals = effectiveMacroGoals(settings, db.weightDao().latest()?.weight, db.latestFatPercent())
-                _aiText.value = GeminiTools.statsInsight(
+                val assessment = GeminiTools.statsInsight(
                     settings,
                     settings.effectiveDailyGoal,
                     current.recentData,
                     Triple(goals.protein, goals.fat, goals.carbs)
                 )
+                if (_state.value.recentData == current.recentData && _state.value.goal == current.goal) {
+                    _aiText.value = assessment
+                }
             } catch (e: Exception) {
                 _aiError.value = e.message ?: "Не удалось получить оценку"
             }
@@ -195,8 +215,7 @@ class ReportViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private suspend fun load(period: Int, goal: Double, proteinGoal: Double?): ReportState {
-        val today = LocalDate.now()
+    private suspend fun load(period: Int, today: LocalDate, goal: Double): ReportState {
         val start = today.minusDays((period - 1).toLong())
         val fmt = DateTimeFormatter.ISO_LOCAL_DATE
 
@@ -248,35 +267,33 @@ class ReportViewModel(application: Application) : AndroidViewModel(application) 
                 "Ел: ${d.names.ifBlank { "—" }}"
         }
 
-        // Стрик: подряд идущие дни с записями, от сегодня (или вчера, если сегодня ещё нет).
-        val allDates = db.mealDao()
-            .mealsBetween(today.minusDays(180).format(fmt), today.format(fmt))
-            .map { it.date }
-            .toSet()
-        var cursor = if (allDates.contains(today.format(fmt))) today else today.minusDays(1)
-        var streak = 0
-        while (allDates.contains(cursor.format(fmt))) {
-            streak++
-            cursor = cursor.minusDays(1)
-        }
-
-        val weights = db.weightDao().since(start.format(fmt))
-        val trendAll = Trend.smooth(
-            db.weightDao().since(start.minusDays(60).format(fmt)).mapNotNull { w ->
-                runCatching { FatBurnPlanner.DayValue(LocalDate.parse(w.date), w.weight) }.getOrNull()
-            }
-        )
+        val streak = calcStreak(db.mealDao().allDates().toSet(), today)
+        val weights = db.weightDao().since(start.minusDays(60).format(fmt)).filter { it.date <= today.toString() }
+        val trendAll = Trend.smooth(weights.mapNotNull { w ->
+            runCatching { FatBurnPlanner.DayValue(LocalDate.parse(w.date), w.weight) }.getOrNull()
+        })
         val weightTrend = trendAll.filter { it.date >= start }
-        val water = db.waterDao().between(start.format(fmt), today.format(fmt))
+        val water = db.waterDao().between(start.format(fmt), today.format(fmt)).sortedBy { it.date }
         val waterAvg = if (water.isEmpty()) 0 else water.sumOf { it.ml } / water.size
-        val lastWeight = db.weightDao().latest()?.weight
-        val waterNorm = ((lastWeight ?: 75.0) * 35).roundToInt()
+        // Норма относится к тем же дням, что и выпитый объём. Измерение действует с даты записи.
+        val workouts = db.workoutDao().between(start.format(fmt), today.format(fmt))
+            .filter { it.done }.mapTo(mutableSetOf()) { it.date }
+        var weight = db.weightDao().latestOnOrBefore(start.toString())?.weight
+        val periodWeights = weights.filter { it.date >= start.toString() }
+        var index = 0
+        val waterDates = water.map { it.date }.ifEmpty { listOf(today.toString()) }
+        val waterNorm = waterDates.map { date ->
+            while (index < periodWeights.size && periodWeights[index].date <= date) {
+                weight = periodWeights[index++].weight
+            }
+            waterNormaMl(weight, date in workouts)
+        }.average().roundToInt()
 
         return ReportState(
             period = period,
             days = days,
             monthly = monthly,
-            weights = weights,
+            hasWater = water.isNotEmpty(),
             weightTrend = weightTrend,
             weeklyLossPercent = Trend.weeklyLossPercent(trendAll),
             waterAvgMl = waterAvg,
@@ -303,6 +320,7 @@ fun ReportScreen(
     viewModel: ReportViewModel = androidx.lifecycle.viewmodel.compose.viewModel(),
     bodyFatViewModel: BodyFatViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
 ) {
+    ObserveCurrentDay(viewModel::onDayChanged)
     val state by viewModel.state.collectAsStateWithLifecycle()
     val aiLoading by viewModel.aiLoading.collectAsStateWithLifecycle()
     val aiText by viewModel.aiText.collectAsStateWithLifecycle()
@@ -344,7 +362,8 @@ fun ReportScreen(
         AnimatedContent(
             targetState = when {
                 !state.loaded -> 0
-                state.days.all { it.kcal == 0.0 } -> 1
+                state.days.none { it.kcal > 0 } && state.weightTrend.isEmpty() && !state.hasWater -> 1
+                state.days.none { it.kcal > 0 } -> 3
                 else -> 2
             },
             transitionSpec = {
@@ -366,6 +385,11 @@ fun ReportScreen(
                     )
                 }
                 1 -> EmptyReport()
+                3 -> Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    if (state.weightTrend.isNotEmpty()) WeightCard(state.weightTrend, state.weeklyLossPercent)
+                    if (state.hasWater) WaterCard(state.waterAvgMl, state.waterNormMl)
+                    LeaderboardEntryCard(onClick = onOpenLeaderboard)
+                }
                 else -> Column {
                     SummaryGrid(state)
                     Spacer(Modifier.height(16.dp))
@@ -472,11 +496,11 @@ private fun NarrativeCard(state: ReportState) {
                 val delta = state.recentAvg - state.goal
                 val line = when {
                     kotlin.math.abs(delta) <= 60 ->
-                        "Последние 3 дня: ${state.recentAvg.roundToInt()} ккал — держитесь цели"
+                        "По последним записям: ${state.recentAvg.roundToInt()} ккал — держитесь цели"
                     delta > 0 ->
-                        "Последние 3 дня: ${state.recentAvg.roundToInt()} ккал — на ${delta.roundToInt()} ккал выше цели"
+                        "По последним записям: ${state.recentAvg.roundToInt()} ккал — на ${delta.roundToInt()} ккал выше цели"
                     else ->
-                        "Последние 3 дня: ${state.recentAvg.roundToInt()} ккал — на ${-delta.roundToInt()} ккал ниже цели"
+                        "По последним записям: ${state.recentAvg.roundToInt()} ккал — на ${-delta.roundToInt()} ккал ниже цели"
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(

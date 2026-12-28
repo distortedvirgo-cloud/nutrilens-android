@@ -1,7 +1,11 @@
 package com.nutrilens.app.data
 
+import androidx.room.Embedded
+import androidx.room.Relation
+
 data class MealWithImages(
-    val meal: MealEntity,
+    @Embedded val meal: MealEntity,
+    @Relation(parentColumn = "id", entityColumn = "mealId")
     val images: List<MealImageEntity>
 )
 

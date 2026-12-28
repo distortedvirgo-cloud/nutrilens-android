@@ -57,10 +57,11 @@ data class AnalyzedItemResult(
     @Serializable(with = StringOrListSerializer::class)
     @SerialName("portion_basis") val portionBasis: String = "",
     @SerialName("calorie_density") val calorieDensity: Double = 0.0,
-    val calories: Double = 0.0,
-    val protein: Double = 0.0,
-    val fat: Double = 0.0,
-    val carbs: Double = 0.0,
+    // Признак пропущенного числа до sanitizeItem. Явный 0 у продукта допустим.
+    val calories: Double = Double.NaN,
+    val protein: Double = Double.NaN,
+    val fat: Double = Double.NaN,
+    val carbs: Double = Double.NaN,
     @Serializable(with = StringOrListSerializer::class)
     val breakdown: String = ""
 )

@@ -54,15 +54,16 @@ import com.nutrilens.app.bg.AnalysisScheduler
 import com.nutrilens.app.bg.ToolJobWorker
 import com.nutrilens.app.data.MealRepository
 import com.nutrilens.app.data.NutriLensDatabase
-import com.nutrilens.app.data.SettingsRepository
 import com.nutrilens.app.data.ToolJobEntity
 import com.nutrilens.app.data.ToolJobRepository
-import com.nutrilens.app.data.WaterRepository
+import com.nutrilens.app.data.QuickActions
 import com.nutrilens.app.insights.waterNormaMl
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -78,11 +79,11 @@ class WaterToolViewModel(application: Application) : AndroidViewModel(applicatio
         database.weightDao(),
         database.workoutDao()
     )
-    private val waterRepository = WaterRepository(database.waterDao())
-    private val settingsRepository = SettingsRepository(database.settingsDao())
     private val jobRepository = ToolJobRepository(database.toolJobDao())
 
-    private val today = LocalDate.now().toString()
+    private val today = MutableStateFlow(LocalDate.now())
+
+    fun onDayChanged(date: LocalDate) { today.value = date }
 
     private val _waterMl = MutableStateFlow(0)
     val waterMl: StateFlow<Int> = _waterMl.asStateFlow()
@@ -107,18 +108,18 @@ class WaterToolViewModel(application: Application) : AndroidViewModel(applicatio
 
     init {
         viewModelScope.launch {
-            _waterMl.value = mealRepository.getWaterMl(today)
-            val weight = mealRepository.getLatestWeight()
-            val workout = mealRepository.getWorkoutDone(today)
-            _normMl.value = waterNormaMl(weight, workout)
+            combine(today, database.observeChanges("water", "weights", "workouts")) { date, _ -> date.toString() }
+                .collectLatest { day ->
+                    _waterMl.value = mealRepository.getWaterMl(day)
+                    val weight = mealRepository.getLatestWeight()
+                    val workout = mealRepository.getWorkoutDone(day)
+                    _normMl.value = waterNormaMl(weight, workout)
+                }
         }
     }
 
     fun add(deltaMl: Int) {
-        viewModelScope.launch {
-            waterRepository.addWater(today, deltaMl)
-            _waterMl.value = mealRepository.getWaterMl(today)
-        }
+        viewModelScope.launch { QuickActions.addWater(getApplication(), deltaMl) }
     }
 
     /**
@@ -152,6 +153,7 @@ class WaterToolViewModel(application: Application) : AndroidViewModel(applicatio
 
 @Composable
 fun WaterToolScreen(onBack: () -> Unit, viewModel: WaterToolViewModel = viewModel()) {
+    ObserveCurrentDay(viewModel::onDayChanged)
     val waterMl by viewModel.waterMl.collectAsStateWithLifecycle()
     val normMl by viewModel.normMl.collectAsStateWithLifecycle()
     val activeJobs by viewModel.activeJobs.collectAsStateWithLifecycle()

@@ -9,6 +9,8 @@ import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.nutrilens.app.ai.GeminiTools
+import com.nutrilens.app.ai.NanoGptHttpException
+import kotlinx.coroutines.CancellationException
 import com.nutrilens.app.ai.ImagePrep
 import com.nutrilens.app.ai.buildRecentMealsContext
 import com.nutrilens.app.ai.mealJson
@@ -40,6 +42,7 @@ class ToolJobWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         val job = jobRepo.byId(jobId) ?: return Result.failure()
         // Защита от повторов: задача уже обработана.
         if (job.status == "DONE") return Result.success()
+        if (job.status == "FAILED") return Result.failure()
 
         val settings = SettingsRepository(db.settingsDao()).get()
         if (settings.apiKey.isBlank() && settings.nanoApiKey.isBlank()) {
@@ -66,8 +69,10 @@ class ToolJobWorker(context: Context, params: WorkerParameters) : CoroutineWorke
             val input = JSONObject(job.input)
             val result = runTool(db, settings, job.kind, input)
             jobRepo.markDone(jobId, result)
-            postDoneNotification(jobId, job.kind, result)
+            runCatching { postDoneNotification(jobId, job.kind, result) }
             Result.success()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             var error = e.message ?: e.javaClass.simpleName
             val lower = error.lowercase()
@@ -75,7 +80,8 @@ class ToolJobWorker(context: Context, params: WorkerParameters) : CoroutineWorke
             if (lower.contains("dns") || lower.contains("сети") || lower.contains("таймаут")) {
                 error += " · Фон ограничен телефоном? Дайте NutriLens «работу без ограничений» (Настройки → Фоновая работа)"
             }
-            val nonRetryable = error.startsWith(com.nutrilens.app.ai.GeminiTransport.DAILY_LIMIT_ERROR) ||
+            val nonRetryable = (e is NanoGptHttpException && e.permanent) ||
+                error.startsWith(com.nutrilens.app.ai.GeminiTransport.DAILY_LIMIT_ERROR) ||
                 lower.contains("http 400") ||
                 lower.contains("http 403") ||
                 lower.contains("ключ")

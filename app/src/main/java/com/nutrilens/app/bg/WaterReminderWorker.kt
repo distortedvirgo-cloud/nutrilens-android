@@ -7,7 +7,7 @@ import com.nutrilens.app.data.NutriLensDatabase
 import com.nutrilens.app.notifications.NotificationHelper
 import java.time.LocalDate
 import java.time.LocalTime
-import kotlin.math.roundToInt
+import com.nutrilens.app.insights.waterNormaMl
 
 /**
  * Периодическое напоминание выпить воды (в рабочие часы 8–21, если норма
@@ -23,12 +23,11 @@ class WaterReminderWorker(context: Context, params: WorkerParameters) : Coroutin
         val today = LocalDate.now().toString()
         val drunkMl = db.waterDao().byDate(today)?.ml ?: 0
 
-        val lastWeight = db.weightDao().latest()?.weight ?: 75.0
-        val normMl = lastWeight * 35
+        val normMl = waterNormaMl(db.weightDao().latest()?.weight, db.workoutDao().byDate(today)?.done == true)
         if (drunkMl >= normMl) return Result.success()
 
-        val text = "Сегодня: $drunkMl мл из ~${normMl.roundToInt()} мл"
-        val contentIntent = NotificationHelper.mainActivityPendingIntent(applicationContext, 1001)
+        val text = "Сегодня: $drunkMl мл из ~$normMl мл"
+        val contentIntent = NotificationHelper.mainActivityPendingIntent(applicationContext, 1001, navigate = "waterTool")
         NotificationHelper.post(
             applicationContext,
             NotificationHelper.CHANNEL_WATER,

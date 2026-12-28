@@ -5,7 +5,12 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import androidx.core.app.NotificationCompat
+import androidx.room.withTransaction
 import androidx.work.CoroutineWorker
+import com.nutrilens.app.ai.NanoGptHttpException
+import com.nutrilens.app.ai.requireMeal
+import com.nutrilens.app.data.AnalysisJobEntity
+import kotlinx.coroutines.CancellationException
 import androidx.work.WorkerParameters
 import com.nutrilens.app.ai.ImagePrep
 import com.nutrilens.app.ai.NO_FOOD_ERROR
@@ -22,8 +27,9 @@ import com.nutrilens.app.notifications.NotificationHelper
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.time.LocalDate
-import java.time.LocalTime
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.UUID
 import kotlin.math.roundToInt
@@ -43,6 +49,7 @@ class MealAnalysisWorker(context: Context, params: WorkerParameters) : Coroutine
         val job = jobRepo.byId(jobId) ?: return Result.failure()
         // Защита от повторов: задача уже обработана.
         if (job.status == "DONE") return Result.success()
+        if (job.status == "FAILED") return Result.failure()
 
         val settings = settingsRepo.get()
         if (settings.apiKey.isBlank() && settings.nanoApiKey.isBlank()) {
@@ -52,7 +59,12 @@ class MealAnalysisWorker(context: Context, params: WorkerParameters) : Coroutine
             return Result.failure()
         }
 
-        jobRepo.markRunning(jobId)
+        val claimed = db.withTransaction {
+            if (jobRepo.byId(jobId)?.status !in listOf("QUEUED", "RUNNING")) return@withTransaction false
+            jobRepo.markRunning(jobId)
+            true
+        }
+        if (!claimed) return Result.success()
         // Прогресс-уведомление с тем же id, что и результат: анализ виден в
         // шторке, приложение можно свернуть/закрыть — воркер доведёт до конца
         // и заменит это уведомление итоговым.
@@ -83,21 +95,33 @@ class MealAnalysisWorker(context: Context, params: WorkerParameters) : Coroutine
         }
 
         return try {
+            // До единой транзакции процесс мог завершиться между insertMeal и markDone.
+            if (job.localDateTime == null && photos.isNotEmpty()) {
+                val previous = db.mealDao().mealIdByImagePath(photos.first().first)
+                if (previous != null) {
+                    jobRepo.markDone(jobId, previous)
+                    db.mealDao().mealById(previous)?.let { postSuccessNotification(jobId, it) }
+                    return Result.success()
+                }
+            }
             val fullBytes = photos.map { ImagePrep.readBytes(File(it.first)) }
             // Память между днями: последние приёмы пищи независимо от даты, в хронологическом порядке.
             val recent = buildRecentMealsContext(db.mealDao().recentMeals(RECENT_MEALS_LIMIT).asReversed())
             val result = analyzeMealCascade(settings, fullBytes, job.note, recent)
-            if (result.items.isEmpty() && result.calories <= 0.0) {
-                val why = result.aiThoughts.trim().take(160)
-                throw RuntimeException(if (why.isNotEmpty()) "$NO_FOOD_ERROR: $why" else NO_FOOD_ERROR)
-            }
-
-            val meal = saveMeal(db, settings.effectiveDailyGoal, photos, result)
-            com.nutrilens.app.widget.WidgetUpdater.refresh(applicationContext)
-            com.nutrilens.app.leaderboard.LeaderboardSync.pushAsync(applicationContext)
-            jobRepo.markDone(jobId, meal.id)
-            postSuccessNotification(jobId, meal)
+            result.requireMeal()
+            val meal = db.withTransaction {
+                if (jobRepo.byId(jobId)?.status != "RUNNING") return@withTransaction null
+                val saved = saveMeal(db, job, settings.effectiveDailyGoal, photos, result)
+                jobRepo.markDone(jobId, saved.id)
+                saved
+            } ?: return Result.success()
+            // После коммита сбой уведомления не должен приводить к новому запросу ИИ.
+            runCatching { com.nutrilens.app.widget.WidgetUpdater.refresh(applicationContext) }
+            runCatching { com.nutrilens.app.leaderboard.LeaderboardSync.pushAsync(applicationContext) }
+            runCatching { postSuccessNotification(jobId, meal) }
             Result.success()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             var error = e.message ?: e.javaClass.simpleName
             val lower = error.lowercase()
@@ -106,7 +130,7 @@ class MealAnalysisWorker(context: Context, params: WorkerParameters) : Coroutine
             if (lower.contains("dns") || lower.contains("сети") || lower.contains("таймаут")) {
                 error += " · Фон ограничен телефоном? Дайте NutriLens «работу без ограничений» (Настройки → Фоновая работа)"
             }
-            val nonRetryable = error.startsWith(NO_FOOD_ERROR) ||
+            val nonRetryable = (e is NanoGptHttpException && e.permanent) || error.startsWith(NO_FOOD_ERROR) ||
                 error.startsWith(com.nutrilens.app.ai.GeminiTransport.DAILY_LIMIT_ERROR) ||
                 lower.contains("http 400") ||
                 lower.contains("http 403") ||
@@ -123,13 +147,16 @@ class MealAnalysisWorker(context: Context, params: WorkerParameters) : Coroutine
 
     private suspend fun saveMeal(
         db: NutriLensDatabase,
+        job: AnalysisJobEntity,
         dailyGoal: Double,
         photos: List<Pair<String, String>>,
         result: com.nutrilens.app.ai.MealAnalysisResult
     ): MealEntity {
-        val mealId = UUID.randomUUID().toString()
-        val date = LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE)
-        val time = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm"))
+        val mealId = job.id
+        val recorded = job.localDateTime?.let { LocalDateTime.parse(it) }
+            ?: LocalDateTime.ofInstant(Instant.ofEpochMilli(job.createdAt), ZoneId.systemDefault())
+        val date = recorded.toLocalDate().toString()
+        val time = recorded.format(DateTimeFormatter.ofPattern("HH:mm"))
 
         val meal = MealEntity(
             id = mealId,
@@ -145,6 +172,7 @@ class MealAnalysisWorker(context: Context, params: WorkerParameters) : Coroutine
             confidenceScore = result.confidenceScore,
             healthScore = result.healthScore?.toInt(),
             healthNote = result.healthNote,
+            createdAt = job.createdAt,
             dailyGoalSnapshot = dailyGoal
         )
 
