@@ -29,7 +29,6 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             val pending = prefs.getString("pending", null)
             val retryFile = if (runAttemptCount > 0 && pending != null) {
                 Backup.localFiles(context).firstOrNull { it.name == pending }
-                    ?: Backup.localFiles(context).firstOrNull()
             } else null
             val file = retryFile ?: Backup.createLocal(context)
             if (!enabled(context)) return@withContext Result.success()
@@ -67,7 +66,7 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             val old = folder(context)
             if (old == uri) return
             if (uri != null) context.contentResolver.takePersistableUriPermission(uri, PERMISSIONS)
-            preferences(context).edit().putString("tree", uri?.toString()).remove("error").apply()
+            preferences(context).edit().putString("tree", uri?.toString()).remove("error").remove("pending").apply()
             if (old != null) runCatching { context.contentResolver.releasePersistableUriPermission(old, PERMISSIONS) }
         }
 

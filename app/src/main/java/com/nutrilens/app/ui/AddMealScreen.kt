@@ -437,7 +437,7 @@ fun AddMealScreen(
         cameraLauncher.launch(uri)
     }
 
-    // Галерея (максимум 10 фото суммарно, обрезка — в колбэке).
+    // Общий лимит проверяет ViewModel с учётом уже выбранных фото.
     val galleryLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(maxItems = 10)
     ) { uris ->

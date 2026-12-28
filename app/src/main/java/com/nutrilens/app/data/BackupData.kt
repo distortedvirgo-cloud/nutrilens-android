@@ -52,10 +52,14 @@ internal data class BackupData(
         checkDates(checkIns.orEmpty().map { it.date })
         checkDates(activity.orEmpty().map { it.date })
         habits.forEach { LocalDate.parse(it.date) }
+        require(meals.all { it.calories >= 0 && it.protein >= 0 && it.fat >= 0 && it.carbs >= 0 })
         require(weights.all { it.weight > 0 } && water.all { it.ml >= 0 })
         val mealIds = meals.map { it.id }.toSet()
         require(mealIds.size == meals.size && mealIds.none { it.isBlank() })
-        meals.forEach { LocalDate.parse(it.date); LocalTime.parse(it.time) }
+        meals.forEach {
+            LocalDate.parse(it.date)
+            LocalTime.parse(it.time)
+        }
         require(items.orEmpty().all { it.mealId in mealIds })
         require(images.orEmpty().all { it.mealId in mealIds && it.kind in setOf("FULL", "THUMB") })
         require(items.orEmpty().distinctBy { it.id }.size == items.orEmpty().size)

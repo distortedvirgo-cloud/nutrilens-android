@@ -37,7 +37,8 @@ internal object Backup {
                 items = db.mealDao().allItems(),
                 images = db.mealDao().allImages(),
                 favorites = db.favoriteDao().allList(),
-                weights = db.weightDao().all(),
+                // В старых версиях можно было ввести ноль. Он не должен блокировать копию всего дневника.
+                weights = db.weightDao().all().filter { it.weight > 0 && it.weight.isFinite() },
                 water = db.waterDao().all(),
                 workouts = db.workoutDao().all(),
                 habits = db.habitLogDao().all(),
@@ -145,14 +146,20 @@ internal object Backup {
         fun finish() { old.delete() }
     }
 
+    private suspend fun requireIdle(db: NutriLensDatabase) {
+        check(db.analysisJobDao().active().isEmpty() && db.refinementJobDao().active().isEmpty() &&
+            db.toolJobDao().active().isEmpty()) { "Дождитесь завершения анализа и повторите импорт" }
+    }
+
     suspend fun restore(context: Context, preview: Preview) = withContext(Dispatchers.IO + NonCancellable) {
         lock.withLock {
             val db = NutriLensDatabase.getInstance(context)
-            val previous = snapshot(context, db)
             val data = preview.data
             val files = mutableListOf<Replacement>()
             val obsolete = mutableListOf<String>()
             try {
+                requireIdle(db)
+                val previous = snapshot(context, db)
                 data.chat?.let {
                     val chat = Replacement(File(context.filesDir, ChatStore.FILE_NAME), preview.staging)
                     chat.stage(BackupCodec.json.encodeToString(it))
@@ -166,8 +173,10 @@ internal object Backup {
                 }
                 saveLocal(context, previous, beforeRestore = true)
                 db.withTransaction {
-                    check(db.analysisJobDao().active().isEmpty() && db.refinementJobDao().active().isEmpty() &&
-                        db.toolJobDao().active().isEmpty()) { "Дождитесь завершения анализа и повторите импорт" }
+                    requireIdle(db)
+                    // Пока писался большой архив, виджет или фоновая задача могли внести правку.
+                    // При несовпадении снимков старые данные остаются на месте.
+                    check(snapshot(context, db) == previous) { "Данные изменились во время копирования. Повторите импорт." }
                     for (paths in db.analysisJobDao().failedPhotoPaths()) {
                         val entries = runCatching { BackupCodec.json.decodeFromString<List<String>>(paths) }.getOrNull()
                         entries.orEmpty().forEach { obsolete += it.split('|') }
@@ -232,8 +241,9 @@ internal object Backup {
                 }
             }
             DataEvents.notifyChanged()
-            WidgetUpdater.refresh(context)
-            ReminderSync.sync(context)
+            // База уже восстановлена. Временный сбой системного сервиса не отменяет импорт.
+            runCatching { WidgetUpdater.refresh(context) }
+            runCatching { ReminderSync.sync(context) }
         }
     }
 }

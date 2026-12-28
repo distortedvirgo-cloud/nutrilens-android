@@ -318,7 +318,8 @@ fun SettingsScreen(
             ) {
                 SettingsSectionTitle(Icons.Rounded.AutoAwesome, "Нейросеть", MaterialTheme.colorScheme.primary)
                 val provider = settings.aiProvider
-                if (if (provider == "nanogpt") settings.nanoApiKey.isBlank() else settings.apiKey.isBlank()) {
+                val selectedKey = if (provider == "nanogpt") settings.nanoApiKey else settings.apiKey
+                if (selectedKey.isBlank()) {
                     Text(
                         text = "Ключ ещё не добавлен — без него ИИ не посчитает калории. Выберите сервис, получите ключ по ссылке и вставьте его ниже.",
                         style = MaterialTheme.typography.bodyMedium,

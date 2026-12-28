@@ -64,6 +64,29 @@ class BackupTest {
     }
 
     @Test
+    fun oldAndroidBackupKeepsOptionalSectionsAbsent() {
+        val fields = Json.parseToJsonElement(BackupCodec.encode(data)).jsonObject
+        val old = JsonObject(fields - setOf("source", "version", "check_ins", "day_activity", "meal_items", "body_measurements"))
+        val result = BackupCodec.decode(old.toString())
+        assertEquals(data.meals, result.meals)
+        assertTrue(result.images == null && result.items == null && result.checkIns == null)
+        assertEquals(result, BackupCodec.decode(BackupCodec.encode(result)))
+    }
+
+    @Test
+    fun legacyWebJsonCanRecoverEmbeddedFood() {
+        val old = buildJsonObject {
+            put("settings", """{"apiMode":"simple"}""")
+            put("meals", """[{"id":"a","date":"2026-03-04","time":"17:24","name":"Суп",
+                "calories":60,"protein":5,"carbs":6,"fat":2,
+                "items":[{"name":"Суп","estimated_weight_g":140,"calories":60,"protein":5,"fat":2,"carbs":6}]}]""")
+        }
+        val result = BackupCodec.decode(old.toString())
+        assertEquals("a", result.items!!.single().mealId)
+        assertTrue(result.items.single().weightG == 140.0)
+    }
+
+    @Test
     fun webCheckInsActivityAndProviderAreConverted() {
         val web = """{
             "source":"nutrilens-web","version":1,"settings":{"apiMode":"free","sex":null,"fatBurnPace":null,
