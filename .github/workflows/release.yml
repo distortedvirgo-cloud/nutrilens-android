@@ -50,7 +50,7 @@ jobs:
       - name: Assemble release APK
         if: steps.version.outputs.exists == 'false'
         run: |
-          ./gradlew --no-daemon assembleRelease
+          ./gradlew --no-daemon testReleaseUnitTest assembleRelease
           # Один APK на релиз: обновлялка берёт первый .apk из релиза.
           cp app/build/outputs/apk/release/app-release.apk "NutriLens-${{ steps.version.outputs.name }}.apk"
       - name: Publish GitHub Release
