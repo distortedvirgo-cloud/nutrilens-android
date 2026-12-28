@@ -24,16 +24,30 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         if (!enabled(context)) return@withContext Result.success()
         val prefs = preferences(context)
         try {
-            val file = Backup.createLocal(context)
+            // Повтор отправляет тот же снимок: недоступная внешняя папка
+            // не должна за несколько минут вытеснить все локальные копии.
+            val pending = prefs.getString("pending", null)
+            val retryFile = if (runAttemptCount > 0 && pending != null) {
+                Backup.localFiles(context).firstOrNull { it.name == pending }
+                    ?: Backup.localFiles(context).firstOrNull()
+            } else null
+            val file = retryFile ?: Backup.createLocal(context)
+            if (!enabled(context)) return@withContext Result.success()
             val tree = folder(context)
-            if (tree != null) copyToFolder(context, tree, file)
-            prefs.edit().remove("error").apply()
+            if (tree != null) {
+                prefs.edit().putString("pending", file.name).apply()
+                copyToFolder(context, tree, file)
+            }
+            prefs.edit().remove("pending").remove("error").apply()
             Result.success()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             prefs.edit().putString("error", "Не удалось завершить автокопирование. Проверьте свободное место и доступ к папке.").apply()
-            if (runAttemptCount < 2) Result.retry() else Result.failure()
+            if (runAttemptCount < 2) Result.retry() else {
+                prefs.edit().remove("pending").apply()
+                Result.failure()
+            }
         }
     }
 
@@ -58,7 +72,7 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         }
 
         fun setEnabled(context: Context, enabled: Boolean) {
-            preferences(context).edit().putBoolean("enabled", enabled).apply()
+            preferences(context).edit().putBoolean("enabled", enabled).remove("pending").apply()
             schedule(context)
         }
 

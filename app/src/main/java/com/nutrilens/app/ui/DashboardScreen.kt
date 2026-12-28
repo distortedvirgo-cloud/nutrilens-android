@@ -321,9 +321,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         val sunday = monday.plusDays(6)
         val currentSettings = settingsRepository.get()
         if (currentSettings.targetFatPercent == null) {
-            val meals = database.mealDao().mealsBetween(monday.toString(), sunday.toString())
-            return Week(meals.groupBy { LocalDate.parse(it.date) }
-                .mapValues { (_, list) -> list.sumOf { it.calories } })
+            val totals = database.mealDao().dailyNutrition(monday.toString(), sunday.toString())
+            return Week(totals.associate { LocalDate.parse(it.date) to it.calories })
         }
         val plan = database.scorePlan(currentSettings)
         val days = database.scoreDays(monday, sunday)
@@ -656,11 +655,15 @@ fun DashboardScreen(
                     Box(Modifier.introIn(2, introDone)) { ProgramCompletedCard(viewModel = programViewModel) }
                 }
             } else if (program != null) {
-                item(key = "program-phase") {
-                    Box(Modifier.introIn(2, introDone)) { ProgramPhaseCard(settings = settings) }
+                if (!program.paused) {
+                    item(key = "program-phase") {
+                        Box(Modifier.introIn(2, introDone)) { ProgramPhaseCard(settings = settings) }
+                    }
                 }
                 item(key = "program-pause") {
-                    ProgramPauseBlock(settings, onPause = programViewModel::pause, onResume = programViewModel::resume)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        ProgramPauseBlock(settings, onPause = programViewModel::pause, onResume = programViewModel::resume)
+                    }
                 }
             }
         }

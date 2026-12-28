@@ -38,7 +38,12 @@ internal object WebBackupImport {
         if (program != null && "fatBurnProgram" !in fields) {
             val android = program.withAliases("current" to "currentPhase", "stayOnMaintenance" to "stayMaintenance")
             val completed = program["completedDate"]?.jsonPrimitive?.contentOrNull != null
-            fields["fatBurnProgram"] = JsonPrimitive(JsonObject(android + ("completed" to JsonPrimitive(completed))).toString())
+            val current = program["currentPhase"]?.jsonPrimitive?.intOrNull ?: 0
+            val phase = program["phases"]?.jsonArray?.getOrNull(current)?.jsonObject
+            val pausedDays = phase?.get("pausedDays")?.jsonPrimitive?.intOrNull ?: 0
+            fields["fatBurnProgram"] = JsonPrimitive(JsonObject(android + mapOf(
+                "completed" to JsonPrimitive(completed), "pausedDays" to JsonPrimitive(pausedDays)
+            )).toString())
             program["startDate"]?.let { fields["fatBurnStartDate"] = it }
         }
         return JsonObject(fields)

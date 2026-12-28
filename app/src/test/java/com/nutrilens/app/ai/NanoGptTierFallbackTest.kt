@@ -27,6 +27,19 @@ class NanoGptTierFallbackTest {
     """)
 
     @Test
+    fun `account errors stop routing and automatic retries`() {
+        for (code in 401..403) {
+            val failure = NanoGptHttpException(code, "{}")
+            assertTrue(failure.permanent)
+            assertSame(failure, assertThrows(NanoGptHttpException::class.java) {
+                failure.checkNanoFallback()
+            })
+        }
+        assertFalse(unavailable.permanent)
+        unavailable.checkNanoFallback()
+    }
+
+    @Test
     fun `senior starts on standard route and switches directly to backup on model outage`() = runBlocking {
         assertNull(defaultNanoServiceTier(NANO_MODEL_SENIOR))
         assertEquals("flex", defaultNanoServiceTier(NANO_MODEL_JUNIOR))

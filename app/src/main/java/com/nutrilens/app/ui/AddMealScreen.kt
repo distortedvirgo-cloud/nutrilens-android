@@ -213,10 +213,12 @@ class AddMealViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun addPhotos(uris: List<Uri>, cameraFile: File? = null) {
-        if (_busy.value || uris.isEmpty()) return
+        if (_busy.value || uris.isEmpty() || _phase.value != AddMealPhase.Idle) return
         val available = 10 - _photos.value.size
-        val selected = uris.take(available)
-        if (selected.isEmpty()) return
+        if (uris.size > available) {
+            _error.value = "За один приём можно добавить до 10 фото. Осталось мест — $available."
+            return
+        }
         _busy.value = true
         _error.value = null
         val directory = File(app.filesDir, "photos/" + UUID.randomUUID())
@@ -224,13 +226,12 @@ class AddMealViewModel(application: Application) : AndroidViewModel(application)
             try {
                 // Каждый пакет получаем целиком. В случае ошибки форма сохраняет прежний набор.
                 val batch = withContext(Dispatchers.IO) {
-                    selected.map { uri ->
+                    uris.map { uri ->
                         ensureActive()
                         ImagePrep.process(app, uri, directory)
                     }
                 }
                 _photos.value = _photos.value + batch
-                if (selected.size < uris.size) _error.value = "Можно добавить до 10 фотографий за раз"
             } catch (e: Exception) {
                 app.appScope.launch(Dispatchers.IO) { directory.deleteRecursively() }
                 if (e is CancellationException) throw e

@@ -19,6 +19,7 @@ import java.util.UUID
 internal object Backup {
     private val lock = Mutex()
     private const val KEEP = 3
+    const val BEFORE_RESTORE = "NutriLens-before-restore.zip"
     private fun directory(context: Context) = File(context.noBackupFilesDir, "backups").apply { mkdirs() }
 
     fun localFiles(context: Context): List<File> = directory(context).listFiles().orEmpty()
@@ -51,14 +52,14 @@ internal object Backup {
     }
 
     /** Публикуем только закрытый архив. Сбой записи не затрагивает ни одну готовую копию. */
-    private fun saveLocal(context: Context, data: BackupData): File {
+    private fun saveLocal(context: Context, data: BackupData, beforeRestore: Boolean = false): File {
         val dir = directory(context)
         val temp = File.createTempFile("writing-", ".part", dir)
         try {
             BackupArchive.write(data.checked(), context.filesDir, temp.outputStream())
-            val archive = File(dir, "NutriLens-${System.currentTimeMillis()}.zip")
+            val archive = File(dir, if (beforeRestore) BEFORE_RESTORE else "NutriLens-${System.currentTimeMillis()}.zip")
             check(temp.renameTo(archive)) { "Не удалось сохранить резервную копию" }
-            localFiles(context).drop(KEEP).forEach { it.delete() }
+            localFiles(context).filter { it.name != BEFORE_RESTORE }.drop(KEEP).forEach { it.delete() }
             return archive
         } finally {
             temp.delete()
@@ -163,7 +164,7 @@ internal object Backup {
                     grocery.stage(data.grocery?.let { BackupCodec.json.encodeToString(it) })
                     files += grocery
                 }
-                saveLocal(context, previous)
+                saveLocal(context, previous, beforeRestore = true)
                 db.withTransaction {
                     check(db.analysisJobDao().active().isEmpty() && db.refinementJobDao().active().isEmpty() &&
                         db.toolJobDao().active().isEmpty()) { "Дождитесь завершения анализа и повторите импорт" }

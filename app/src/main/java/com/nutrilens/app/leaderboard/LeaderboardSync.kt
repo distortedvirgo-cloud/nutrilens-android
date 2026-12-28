@@ -16,6 +16,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
@@ -39,15 +41,12 @@ import java.util.concurrent.TimeUnit
 class LeaderboardSync(context: Context) {
 
     private val appContext = context.applicationContext
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
-        .build()
     private val json = Json { ignoreUnknownKeys = true }
 
     /** Свои последние дни (сегодня — всегда) → PUT. Ник пуст или прокси не задан — false. */
-    suspend fun pushOwn(): Boolean {
+    suspend fun pushOwn(): Boolean = pushLock.withLock { pushSnapshot() }
+
+    private suspend fun pushSnapshot(): Boolean {
         if (API.isBlank()) return false
         return withContext(Dispatchers.IO) {
             try {
@@ -73,6 +72,11 @@ class LeaderboardSync(context: Context) {
                             .associate { it.date.toString() to DayScore.compute(it, plan.calories, plan.protein, plan.stepGoal).total }
                     }
                 }.getOrDefault(emptyMap())
+                // Сервер объединяет даты. Явный ноль исключает удалённый день из зачёта,
+                // в том числе если при удалении сеть была недоступна.
+                for (offset in 1L until SYNC_DAYS) {
+                    days.putIfAbsent(today.minusDays(offset).toString(), 0.0 to 0.0)
+                }
                 val body = buildJsonObject {
                     put("secret", PlayerIdentity.secret(appContext))
                     put("nickname", nickname)
@@ -117,7 +121,14 @@ class LeaderboardSync(context: Context) {
 
     companion object {
         private const val TAG = "LeaderboardSync"
-        private const val SYNC_DAYS = 7L
+        // Интервал хранения результатов на сервере (leaderboard-worker MAX_DAYS).
+        private const val SYNC_DAYS = 35L
+        private val pushLock = Mutex()
+        private val http = OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .build()
         /** Адрес прокси (не секрет): BuildConfig.LEADERBOARD_API. */
         val API: String get() = BuildConfig.LEADERBOARD_API.trimEnd('/')
 

@@ -144,7 +144,7 @@ internal fun BackupControls(vm: BackupViewModel = viewModel()) {
         NutriSwitch(vm.automatic, vm::toggle, enabled = !vm.busy)
     }
     Text(
-        "В приложении хранятся три последние копии. При удалении NutriLens они исчезнут. " +
+        "В приложении хранятся три последние копии и отдельная копия перед восстановлением. При удалении NutriLens они исчезнут. " +
             "Чтобы перенести данные на другой телефон, сохраните ZIP отдельно.",
         style = MaterialTheme.typography.bodySmall
     )
@@ -162,8 +162,9 @@ internal fun BackupControls(vm: BackupViewModel = viewModel()) {
     SoftButton("Создать копию сейчас", vm::create, enabled = !vm.busy, modifier = Modifier.fillMaxWidth())
     vm.archives.forEach { file ->
         val title = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(java.util.Date(file.lastModified()))
+        val action = if (file.name == Backup.BEFORE_RESTORE) "До восстановления" else "Восстановить"
         TextAction(
-            "Восстановить • $title • ${Formatter.formatShortFileSize(context, file.length())}",
+            "$action • $title • ${Formatter.formatShortFileSize(context, file.length())}",
             onClick = { vm.inspect(file) }, enabled = !vm.busy
         )
     }

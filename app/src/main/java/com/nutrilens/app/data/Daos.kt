@@ -8,6 +8,16 @@ import androidx.room.Transaction
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
+data class DailyNutrition(
+    val date: String,
+    val calories: Double,
+    val protein: Double,
+    val fat: Double,
+    val carbs: Double
+)
+
+data class DatedMealName(val date: String, val name: String)
+
 @Dao
 abstract class MealDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -32,6 +42,15 @@ abstract class MealDao {
 
     @Query("SELECT * FROM meals WHERE date BETWEEN :start AND :end ORDER BY date, time")
     abstract suspend fun mealsBetween(start: String, end: String): List<MealEntity>
+
+    @Query("""
+        SELECT date, SUM(calories) AS calories, SUM(protein) AS protein, SUM(fat) AS fat, SUM(carbs) AS carbs
+        FROM meals WHERE date BETWEEN :start AND :end GROUP BY date ORDER BY date
+    """)
+    abstract suspend fun dailyNutrition(start: String, end: String): List<DailyNutrition>
+
+    @Query("SELECT date, name FROM meals WHERE date IN (:dates) ORDER BY date, time")
+    abstract suspend fun namesForDays(dates: List<String>): List<DatedMealName>
 
     @Query("SELECT * FROM meals ORDER BY date DESC, time DESC LIMIT :limit")
     abstract suspend fun recentMeals(limit: Int): List<MealEntity>
@@ -66,10 +85,10 @@ abstract class MealDao {
     @Query("DELETE FROM meal_items WHERE mealId = :mealId")
     abstract suspend fun deleteItemsByMeal(mealId: String)
 
-    @Query("SELECT * FROM meal_images")
+    @Query("SELECT * FROM meal_images WHERE mealId IN (SELECT id FROM meals)")
     abstract suspend fun allImages(): List<MealImageEntity>
 
-    @Query("SELECT * FROM meal_items")
+    @Query("SELECT * FROM meal_items WHERE mealId IN (SELECT id FROM meals)")
     abstract suspend fun allItems(): List<MealItemEntity>
 
     @Query("SELECT * FROM meals")

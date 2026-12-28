@@ -21,6 +21,45 @@ class MealSanityTest {
     )
 
     @Test
+    fun `неполный разбор сохраняет итог и БЖУ`() {
+        val raw = """{"name":"Омлет","calories":200,"protein":15,"fat":15,"carbs":1,"items":[{"name":"Омлет"}]}"""
+        val meal = finalizeMeal(mealJson.decodeFromString(MealAnalysisResult.serializer(), raw))
+        assertEquals(200.0, meal.calories, 0.01)
+        assertEquals(15.0, meal.protein, 0.01)
+        assertEquals(15.0, meal.fat, 0.01)
+        assertEquals(1.0, meal.carbs, 0.01)
+        assertEquals(0.0, meal.items.single().calories, 0.01)
+    }
+
+    @Test
+    fun `частично заполненные продукты не занижают итог`() {
+        val meal = MealAnalysisResult(
+            name = "Обед", calories = 500.0, protein = 30.0,
+            items = listOf(AnalyzedItemResult("Хлеб", calories = 100.0), AnalyzedItemResult("Суп"))
+        )
+        assertEquals(500.0, finalizeMeal(meal).calories, 0.01)
+        val withCalories = meal.copy(items = listOf(AnalyzedItemResult("Суп", calories = 350.0)))
+        val fixed = finalizeMeal(withCalories)
+        assertEquals(350.0, fixed.calories, 0.01)
+        assertEquals(30.0, fixed.protein, 0.01)
+    }
+
+    @Test(expected = RuntimeException::class)
+    fun `пустой ответ нельзя применять к уже сохранённому блюду`() {
+        MealAnalysisResult(name = "Еда не найдена").requireMeal()
+    }
+
+    @Test
+    fun `неполные калории ингредиентов сохраняют оценку порции`() {
+        val raw = """
+            {"title":"Обед","servings":1,"ingredients":[{"name":"хлеб","calories":100},{"name":"суп"}],
+             "steps":["Подогреть"],"nutrition_per_serving":{"calories":500}}
+        """
+        val recipe = RecipeAi.parse(raw, RecipeAi.Input(kind = "text")).first
+        assertEquals(500.0, recipe.nutrition.calories, 0.01)
+    }
+
+    @Test
     fun `калории без значения восстанавливаются по БЖУ`() {
         val fixed = sanitizeItem(item(p = 10.0, f = 5.0, c = 20.0))
         assertEquals(165.0, fixed.calories, 0.01)

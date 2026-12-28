@@ -113,8 +113,7 @@ data class DayStat(
     val kcal: Double,
     val protein: Double,
     val fat: Double = 0.0,
-    val carbs: Double = 0.0,
-    val names: String = ""
+    val carbs: Double = 0.0
 )
 
 data class ReportState(
@@ -219,19 +218,16 @@ class ReportViewModel(application: Application) : AndroidViewModel(application) 
         val start = today.minusDays((period - 1).toLong())
         val fmt = DateTimeFormatter.ISO_LOCAL_DATE
 
-        val meals = db.mealDao().mealsBetween(start.format(fmt), today.format(fmt))
-        val byDate = meals.groupBy { it.date }
-
+        val byDate = db.mealDao().dailyNutrition(start.format(fmt), today.format(fmt)).associateBy { it.date }
         val days = (0 until period).map { offset ->
             val date = start.plusDays(offset.toLong())
-            val list = byDate[date.format(fmt)].orEmpty()
+            val totals = byDate[date.format(fmt)]
             DayStat(
                 date = date,
-                kcal = list.sumOf { it.calories },
-                protein = list.sumOf { it.protein },
-                fat = list.sumOf { it.fat },
-                carbs = list.sumOf { it.carbs },
-                names = list.joinToString(", ") { it.name }
+                kcal = totals?.calories ?: 0.0,
+                protein = totals?.protein ?: 0.0,
+                fat = totals?.fat ?: 0.0,
+                carbs = totals?.carbs ?: 0.0
             )
         }
 
@@ -261,10 +257,14 @@ class ReportViewModel(application: Application) : AndroidViewModel(application) 
         val recentThree = withMeals.takeLast(3)
         val recentAvg = if (recentThree.isEmpty()) 0.0
         else recentThree.sumOf { it.kcal } / recentThree.size
-        val recentData = withMeals.takeLast(14).joinToString("\n") { d ->
+        val recent = withMeals.takeLast(14)
+        val names = if (recent.isEmpty()) emptyMap() else {
+            db.mealDao().namesForDays(recent.map { it.date.toString() }).groupBy({ it.date }, { it.name })
+        }
+        val recentData = recent.joinToString("\n") { d ->
             "${d.date}: ${d.kcal.roundToInt()} ккал " +
                 "(Б:${d.protein.roundToInt()} Ж:${d.fat.roundToInt()} У:${d.carbs.roundToInt()}). " +
-                "Ел: ${d.names.ifBlank { "—" }}"
+                "Ел: ${names[d.date.toString()].orEmpty().joinToString(", ").ifBlank { "—" }}"
         }
 
         val streak = calcStreak(db.mealDao().allDates().toSet(), today)

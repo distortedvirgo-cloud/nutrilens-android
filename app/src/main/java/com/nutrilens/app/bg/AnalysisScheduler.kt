@@ -3,6 +3,8 @@ package com.nutrilens.app.bg
 import com.nutrilens.app.data.AnalysisJobEntity
 import android.content.Context
 import android.os.Build
+import android.util.Log
+import kotlinx.coroutines.CancellationException
 import androidx.room.withTransaction
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ListenableWorker
@@ -54,9 +56,15 @@ object AnalysisScheduler {
     private inline fun <reified W : ListenableWorker> recover(context: Context, ids: List<String>) {
         if (ids.isEmpty()) return
         // Старые версии не связывали UUID WorkManager с id в Room. Не дублируем их работу.
-        val existing = WorkManager.getInstance(context).getWorkInfosByTag(W::class.java.name).get()
-        if (existing.any { !it.state.isFinished && TRACKED !in it.tags }) return
-        ids.forEach { enqueue<W>(context, it) }
+        try {
+            val existing = WorkManager.getInstance(context).getWorkInfosByTag(W::class.java.name).get()
+            if (existing.any { !it.state.isFinished && TRACKED !in it.tags }) return
+            ids.forEach { enqueue<W>(context, it) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("AnalysisScheduler", "Не удалось восстановить очередь " + W::class.java.simpleName, e)
+        }
     }
 
     /** Один снимок формы — одна задача, в порядке выбора фото. */

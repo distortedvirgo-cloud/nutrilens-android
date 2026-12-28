@@ -1,6 +1,11 @@
 package com.nutrilens.app.insights
 
 import com.nutrilens.app.data.FatBurnProgramCodec
+import com.nutrilens.app.data.SettingsEntity
+import com.nutrilens.app.data.checkInsActive
+import com.nutrilens.app.data.fatBurnProgramState
+import com.nutrilens.app.data.nextCheckInDate
+import com.nutrilens.app.data.withProgram
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -96,6 +101,19 @@ class FatBurnProgramTest {
         assertTrue(p.completed)
         assertTrue(p.awaitingChoice)
         assertEquals(p, FatBurnProgramCodec.decode(FatBurnProgramCodec.encode(p)))
+    }
+
+    @Test fun `пауза сохраняется с программой и останавливает чек-ины до продолжения`() {
+        val program = FatBurnProgram.create(start, 22.0, 15.0, 85.0, true)
+        val paused = FatBurnProgram.pause(program, start.plusDays(10))
+        val settings = SettingsEntity(targetFatPercent = 15.0, fatBurnStartDate = start.toString()).withProgram(paused)
+        assertFalse(settings.checkInsActive)
+        assertEquals(null, settings.nextCheckInDate(start.plusDays(14)))
+        val restored = requireNotNull(settings.fatBurnProgramState)
+        assertEquals(paused, FatBurnProgram.pause(restored, start.plusDays(15)))
+        val resumed = FatBurnProgram.resume(restored, start.plusDays(20))
+        assertTrue(settings.withProgram(resumed).checkInsActive)
+        assertEquals(10, FatBurnProgram.daysInPhase(resumed, start.plusDays(20)))
     }
 
     @Test fun `пауза не идёт в срок этапа`() {

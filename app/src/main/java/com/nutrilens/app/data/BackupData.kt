@@ -4,6 +4,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -82,11 +83,12 @@ internal data class BackupData(
 
 internal object BackupCodec {
     val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
+    private val optionalArrays = setOf("chat_history", "meal_items", "meal_images", "check_ins", "day_activity", "body_measurements")
     private val privateSettings = setOf("apiKey", "nanoApiKey", "nanoApiEndpoint", "updateRepo")
 
     fun encode(snapshot: BackupData): String {
         val fields = json.encodeToJsonElement(snapshot).jsonObject.toMutableMap()
-        if (snapshot.images == null) fields.remove("meal_images")
+        for (name in optionalArrays) if (fields[name] == JsonNull) fields.remove(name)
         val root = JsonObject(fields)
         val settings = root["settings"] as? JsonObject ?: return root.toString()
         return JsonObject(root + ("settings" to JsonObject(settings - privateSettings))).toString()
@@ -100,7 +102,7 @@ internal object BackupCodec {
         val normalized = WebBackupImport.normalize(root, inlinePhoto).toMutableMap()
         val settings = normalized["settings"] as? JsonObject
         if (settings != null) normalized["settings"] = JsonObject(settings - privateSettings)
-        for (name in listOf("chat_history", "meal_items", "meal_images", "check_ins", "day_activity", "body_measurements")) {
+        for (name in optionalArrays) {
             require(name !in normalized || normalized[name] is JsonArray)
         }
         return json.decodeFromJsonElement<BackupData>(JsonObject(normalized)).checked()
