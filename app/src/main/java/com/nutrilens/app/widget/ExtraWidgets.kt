@@ -13,7 +13,7 @@ import kotlin.math.roundToInt
 class TodayWidgetProvider : AppWidgetProvider() {
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
         val pending = goAsync()
-        WidgetSupport.update(context, TodayWidgetProvider::class.java, appWidgetIds, ::build) { pending.finish() }
+        WidgetSupport.update(context, TodayWidgetProvider::class.java, appWidgetIds) { pending.finish() }
     }
 
     override fun onAppWidgetOptionsChanged(
@@ -26,12 +26,7 @@ class TodayWidgetProvider : AppWidgetProvider() {
     }
 
     companion object {
-        fun requestUpdate(context: Context) {
-            WidgetSupport.update(context, TodayWidgetProvider::class.java, build = ::build)
-        }
-
-        private suspend fun build(context: Context): RemoteViews {
-            val day = WidgetSupport.load(context)
+        internal fun build(context: Context, day: WidgetDay): RemoteViews {
             val dark = WidgetSupport.isDark(context)
             val views = RemoteViews(context.packageName, R.layout.widget_today)
             val ringColor = when {
@@ -62,8 +57,8 @@ class TodayWidgetProvider : AppWidgetProvider() {
             macro(R.id.w_carbs_text, R.id.w_carbs_bar, "Углеводы", day.carbs, day.carbsGoal)
 
             views.setTextViewText(R.id.w_water, "Вода ${day.waterMl} / ${day.waterNormMl} мл")
-            views.setOnClickPendingIntent(R.id.widget_root, WidgetSupport.openApp(context, 1101, "dashboard"))
-            views.setOnClickPendingIntent(R.id.w_btn_camera, WidgetSupport.openApp(context, 1102, "add/camera"))
+            views.setOnClickPendingIntent(R.id.widget_root, WidgetSupport.openApp(context, 3101, "dashboard"))
+            views.setOnClickPendingIntent(R.id.w_btn_camera, WidgetSupport.openApp(context, 3102, "add/camera"))
             views.setOnClickPendingIntent(R.id.w_btn_water, WidgetSupport.addWaterIntent(context))
             return views
         }
@@ -74,16 +69,11 @@ class TodayWidgetProvider : AppWidgetProvider() {
 class WaterWidgetProvider : AppWidgetProvider() {
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
         val pending = goAsync()
-        WidgetSupport.update(context, WaterWidgetProvider::class.java, appWidgetIds, ::build) { pending.finish() }
+        WidgetSupport.update(context, WaterWidgetProvider::class.java, appWidgetIds) { pending.finish() }
     }
 
     companion object {
-        fun requestUpdate(context: Context) {
-            WidgetSupport.update(context, WaterWidgetProvider::class.java, build = ::build)
-        }
-
-        private suspend fun build(context: Context): RemoteViews {
-            val day = WidgetSupport.load(context)
+        internal fun build(context: Context, day: WidgetDay): RemoteViews {
             val dark = WidgetSupport.isDark(context)
             val views = RemoteViews(context.packageName, R.layout.widget_water)
             views.setImageViewBitmap(
@@ -97,7 +87,7 @@ class WaterWidgetProvider : AppWidgetProvider() {
             )
             views.setTextViewText(R.id.w_water_ml, "${day.waterMl}")
             views.setTextViewText(R.id.w_water_norm, "из ${day.waterNormMl} мл")
-            views.setOnClickPendingIntent(R.id.widget_root, WidgetSupport.openApp(context, 1201, "dashboard"))
+            views.setOnClickPendingIntent(R.id.widget_root, WidgetSupport.openApp(context, 3201, "waterTool"))
             views.setOnClickPendingIntent(R.id.w_btn_water, WidgetSupport.addWaterIntent(context))
             return views
         }
@@ -108,7 +98,7 @@ class WaterWidgetProvider : AppWidgetProvider() {
 class QuickAddWidgetProvider : AppWidgetProvider() {
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
         val views = RemoteViews(context.packageName, R.layout.widget_quick)
-        views.setOnClickPendingIntent(R.id.widget_root, WidgetSupport.openApp(context, 1301, "add/camera"))
+        views.setOnClickPendingIntent(R.id.widget_root, WidgetSupport.openApp(context, 3301, "add/camera"))
         appWidgetIds.forEach { appWidgetManager.updateAppWidget(it, views) }
     }
 }

@@ -97,6 +97,30 @@ class StrengthAnalyzerTest {
         StrengthAnalyzer.analyze(rows, today, blockStart = null, bodyweightAt = { 94.0 }, settings = settings, previousIndices = prev, deload = deload)
 
     @Test
+    fun cardioAndWarmupsDoNotCountAsStrengthDays() {
+        val run = set(today, "Бег", null, null, sec = 1800).copy(distanceKm = 5.0)
+        val rows = listOf(
+            run,
+            run.copy(start = run.start.minusDays(2)),
+            set(today.minusDays(1), "Жим", 20.0, 8, WorkoutCsv.SetType.WARMUP),
+            set(today.minusDays(2), "Жим", 60.0, 5),
+            set(today.minusDays(3), "Планка", null, null, sec = 60)
+        )
+        assertEquals(setOf(today.minusDays(2), today.minusDays(3)), StrengthAnalyzer.strengthDates(rows))
+        assertTrue(StrengthAnalyzer.strengthDates(listOf(run)).isEmpty())
+    }
+
+    @Test
+    fun cardioDoesNotInterruptBreakInStrengthTraining() {
+        val rows = listOf(
+            set(today.minusDays(30), "Жим", 70.0, 5),
+            set(today.minusDays(15), "Бег", null, null, sec = 3600).copy(distanceKm = 10.0),
+            set(today, "Жим", 60.0, 5)
+        )
+        assertEquals(today.plusDays(StrengthAnalyzer.REENTRY_DAYS), analyze(rows).reEntryUntil)
+    }
+
+    @Test
     fun stableIsGreen() {
         val r = analyze(program { 1.0 })
         assertEquals(StrengthAnalyzer.Signal.GREEN, r.signal)

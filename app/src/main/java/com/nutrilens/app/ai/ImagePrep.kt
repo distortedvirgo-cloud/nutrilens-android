@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.net.Uri
 import androidx.exifinterface.media.ExifInterface
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -61,6 +62,43 @@ object ImagePrep {
             .forEach { it.recycle() }
 
         return ProcessedImages(fullFile, thumbFile)
+    }
+
+    /** Подготовленная копия для чата или инструмента. Оригинал остаётся у пользователя. */
+    fun attachment(context: Context, uri: Uri, subdir: String): File {
+        val images = process(context, uri, File(context.filesDir, subdir))
+        images.thumb.delete()
+        return images.full
+    }
+
+    /** Оставляем запас под Base64 и промпт в одном запросе NanoGPT. Файлы дневника не меняем. */
+    fun fitNanoRequest(photos: List<ByteArray>): List<ByteArray> {
+        val budget = 3 * 1024 * 1024
+        if (photos.sumOf { it.size.toLong() } <= budget) return photos
+        val perPhoto = budget / photos.size
+        return photos.map { jpeg ->
+            if (jpeg.size <= perPhoto) return@map jpeg
+            val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+                ?: throw IllegalArgumentException("Не удалось прочитать фотографию")
+            try {
+                val output = ByteArrayOutputStream()
+                var side = 1280
+                do {
+                    val scaled = scaleToFit(bitmap, side)
+                    output.reset()
+                    try {
+                        check(scaled.compress(Bitmap.CompressFormat.JPEG, 80, output))
+                    } finally {
+                        if (scaled !== bitmap) scaled.recycle()
+                    }
+                    side = side * 3 / 4
+                } while (output.size() > perPhoto && side >= 128)
+                check(output.size() <= perPhoto) { "Слишком много фотографий для одного запроса" }
+                output.toByteArray()
+            } finally {
+                bitmap.recycle()
+            }
+        }
     }
 
     fun readBytes(file: File): ByteArray = file.readBytes()

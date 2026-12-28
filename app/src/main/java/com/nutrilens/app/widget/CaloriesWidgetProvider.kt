@@ -1,28 +1,15 @@
 package com.nutrilens.app.widget
 
-import com.nutrilens.app.insights.effectiveDailyGoal
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
-import android.content.ComponentName
 import android.content.Context
-import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
 import android.os.Bundle
 import android.widget.RemoteViews
-import com.nutrilens.app.MainActivity
 import com.nutrilens.app.R
-import com.nutrilens.app.data.NutriLensDatabase
-import com.nutrilens.app.data.SettingsEntity
-import com.nutrilens.app.data.SettingsRepository
-import com.nutrilens.app.data.latestFatPercent
-import com.nutrilens.app.insights.effectiveMacroGoals
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import java.time.LocalDate
 import kotlin.math.roundToInt
 
 /**
@@ -39,16 +26,7 @@ class CaloriesWidgetProvider : AppWidgetProvider() {
     ) {
         if (appWidgetIds.isEmpty()) return
         val pending = goAsync()
-        CoroutineScope(Dispatchers.IO).launch {
-            try {
-                val views = buildViews(context)
-                appWidgetIds.forEach { appWidgetManager.updateAppWidget(it, views) }
-            } catch (_: Exception) {
-                // Виджет не должен ронять приложение — данные исправит следующее обновление.
-            } finally {
-                pending.finish()
-            }
-        }
+        WidgetSupport.update(context, CaloriesWidgetProvider::class.java, appWidgetIds) { pending.finish() }
     }
 
     override fun onAppWidgetOptionsChanged(
@@ -61,28 +39,13 @@ class CaloriesWidgetProvider : AppWidgetProvider() {
     }
 
     companion object {
-        private suspend fun buildViews(context: Context): RemoteViews {
-            val db = NutriLensDatabase.getInstance(context)
-            val today = LocalDate.now().toString()
-            val settings = SettingsRepository(db.settingsDao()).get()
-                ?: SettingsEntity()
-            val meals = db.mealDao().mealsBetween(today, today)
-            val eaten = meals.sumOf { it.calories }
-            val goal = settings.effectiveDailyGoal
-            val remaining = (goal - eaten).roundToInt()
-            val isOver = remaining < 0
-            val weightKg = db.weightDao().latest()?.weight
-
-            val protein = meals.sumOf { it.protein }.roundToInt()
-            val fat = meals.sumOf { it.fat }.roundToInt()
-            val carbs = meals.sumOf { it.carbs }.roundToInt()
-            val macroGoals = effectiveMacroGoals(settings, weightKg, db.latestFatPercent())
-
-            // Светлая/тёмная тема: eсли в системе тёмный режим — тёмная капсула.
-            val dark = (context.resources.configuration.uiMode and
-                Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-
-            // В БД load: синхронный доступ из фонового потока допустим (short-lived).
+        internal fun build(context: Context, day: WidgetDay): RemoteViews {
+            val (eaten, goal) = day
+            val isOver = day.isOver
+            val protein = day.protein.roundToInt()
+            val fat = day.fat.roundToInt()
+            val carbs = day.carbs.roundToInt()
+            val dark = WidgetSupport.isDark(context)
             val views = RemoteViews(
                 context.packageName,
                 if (dark) R.layout.widget_calories_dark else R.layout.widget_calories
@@ -91,16 +54,10 @@ class CaloriesWidgetProvider : AppWidgetProvider() {
                 R.id.widget_ring,
                 drawRingBitmap(
                     context,
-                    calFraction = (eaten / goal).toFloat().coerceIn(0f, 1f),
-                    proteinFraction = if (macroGoals.protein > 0) {
-                        (protein / macroGoals.protein).toFloat().coerceIn(0f, 1f)
-                    } else 0f,
-                    fatFraction = if (macroGoals.fat > 0) {
-                        (fat / macroGoals.fat).toFloat().coerceIn(0f, 1f)
-                    } else 0f,
-                    carbsFraction = if (macroGoals.carbs > 0) {
-                        (carbs / macroGoals.carbs).toFloat().coerceIn(0f, 1f)
-                    } else 0f,
+                    calFraction = day.fraction(eaten, goal),
+                    proteinFraction = day.fraction(day.protein, day.proteinGoal),
+                    fatFraction = day.fraction(day.fat, day.fatGoal),
+                    carbsFraction = day.fraction(day.carbs, day.carbsGoal),
                     isOver = isOver,
                     dark = dark
                 )
@@ -132,27 +89,10 @@ class CaloriesWidgetProvider : AppWidgetProvider() {
             views.setOnClickPendingIntent(
                 R.id.widget_root,
                 com.nutrilens.app.notifications.NotificationHelper.mainActivityPendingIntent(
-                    context, 1001, navigate = "add"
+                    context, 3001, navigate = "add"
                 )
             )
             return views
-        }
-
-        /** Перерисовать все виджеты (вызывается после изменений дневника). */
-        fun requestUpdate(context: Context) {
-            val appContext = context.applicationContext
-            val manager = AppWidgetManager.getInstance(appContext)
-            val ids = manager.getAppWidgetIds(
-                ComponentName(appContext, CaloriesWidgetProvider::class.java)
-            )
-            if (ids.isEmpty()) return
-            CoroutineScope(Dispatchers.IO).launch {
-                try {
-                    val views = buildViews(appContext)
-                    ids.forEach { manager.updateAppWidget(it, views) }
-                } catch (_: Exception) {
-                }
-            }
         }
 
         private const val COLOR_GREEN = 0xFF12A174.toInt()
@@ -269,8 +209,6 @@ class CaloriesWidgetProvider : AppWidgetProvider() {
 object WidgetUpdater {
     /** Перерисовать все виджеты приложения после изменения дневника. */
     fun refresh(context: Context) {
-        CaloriesWidgetProvider.requestUpdate(context)
-        TodayWidgetProvider.requestUpdate(context)
-        WaterWidgetProvider.requestUpdate(context)
+        WidgetSupport.update(context)
     }
 }

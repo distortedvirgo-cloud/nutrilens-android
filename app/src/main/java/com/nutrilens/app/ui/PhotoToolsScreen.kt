@@ -2,7 +2,6 @@ package com.nutrilens.app.ui
 
 import com.nutrilens.app.insights.effectiveDailyGoal
 import androidx.compose.foundation.shape.CircleShape
-import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -55,7 +54,10 @@ import org.json.JSONObject
 import java.io.File
 import java.time.LocalDate
 import kotlin.math.roundToInt
-import kotlin.random.Random
+import com.nutrilens.app.ai.ImagePrep
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 private enum class PhotoToolKind { FRIDGE, MENU }
 
@@ -65,21 +67,14 @@ fun FridgeScreen(onBack: () -> Unit) = PhotoToolScreen(PhotoToolKind.FRIDGE, onB
 @Composable
 fun MenuScreen(onBack: () -> Unit) = PhotoToolScreen(PhotoToolKind.MENU, onBack)
 
-private fun Context.copyToToolImage(uri: Uri, subdir: String): File? = runCatching {
-    val dir = File(filesDir, subdir).apply { mkdirs() }
-    val file = File(dir, "tool_${System.currentTimeMillis()}_${Random.nextInt(100_000)}.jpg")
-    contentResolver.openInputStream(uri)?.use { input ->
-        file.outputStream().use { output -> input.copyTo(output) }
-    }
-    file
-}.getOrNull()
-
 @Composable
 private fun PhotoToolScreen(kind: PhotoToolKind, onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var photos by remember { mutableStateOf<List<File>>(emptyList()) }
+    var preparing by remember { mutableStateOf(false) }
+    var photoError by remember { mutableStateOf<String?>(null) }
     var useRemaining by remember { mutableStateOf(true) }
 
     // Фоновая задача инструмента: активная/неудавшаяся/последний готовый результат.
@@ -93,8 +88,23 @@ private fun PhotoToolScreen(kind: PhotoToolKind, onBack: () -> Unit) {
         ActivityResultContracts.PickMultipleVisualMedia(maxItems = 4)
     ) { uris: List<Uri> ->
         val subdir = if (kind == PhotoToolKind.FRIDGE) "fridge_images" else "menu_images"
-        val copied = uris.mapNotNull { context.copyToToolImage(it, subdir) }
-        photos = (photos + copied).takeLast(4)
+        preparing = true
+        photoError = null
+        scope.launch {
+            try {
+                val selected = uris.take(4 - photos.size)
+                val copied = withContext(Dispatchers.IO) {
+                    selected.map { ImagePrep.attachment(context, it, subdir) }
+                }
+                photos = photos + copied
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                photoError = "Не удалось подготовить фотографии"
+            } finally {
+                preparing = false
+            }
+        }
     }
 
     val title = if (kind == PhotoToolKind.FRIDGE) "Холодильник" else "Ресторан"
@@ -110,7 +120,7 @@ private fun PhotoToolScreen(kind: PhotoToolKind, onBack: () -> Unit) {
      * в job.input и ставит ToolJobWorker; результат приходит через lastDone.
      */
     fun analyze() {
-        if (photos.isEmpty() || activeJobs.isNotEmpty()) return
+        if (preparing || photos.isEmpty() || activeJobs.isNotEmpty()) return
         scope.launch {
             val db = NutriLensDatabase.getInstance(context)
             val mealRepository = MealRepository(
@@ -181,7 +191,7 @@ private fun PhotoToolScreen(kind: PhotoToolKind, onBack: () -> Unit) {
                     }
                 }
             }
-            if (photos.size < 4) {
+            if (!preparing && photos.size < 4) {
                 Box(
                     modifier = Modifier
                         .size(76.dp)
@@ -205,6 +215,7 @@ private fun PhotoToolScreen(kind: PhotoToolKind, onBack: () -> Unit) {
             }
         }
 
+        photoError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         if (activeJobs.isNotEmpty()) {
             Spacer(Modifier.height(12.dp))
             ToolJobProcessingCard(title)
@@ -224,7 +235,7 @@ private fun PhotoToolScreen(kind: PhotoToolKind, onBack: () -> Unit) {
         PillButton(
             text = cta,
             onClick = ::analyze,
-            enabled = photos.isNotEmpty() && activeJobs.isEmpty(),
+            enabled = !preparing && photos.isNotEmpty() && activeJobs.isEmpty(),
             modifier = Modifier.fillMaxWidth()
         )
 

@@ -26,7 +26,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.style.TextAlign
 import com.nutrilens.app.ui.theme.Motion
 import com.nutrilens.app.ui.theme.NutriTheme
-import android.content.Context
 import android.net.Uri
 import android.util.Base64
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -94,7 +93,10 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.time.LocalDate
 import kotlin.math.roundToInt
-import kotlin.random.Random
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -107,7 +109,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     )
     private val settingsRepository = SettingsRepository(database.settingsDao())
 
-    private val today = LocalDate.now().toString()
 
     private val _messages = MutableStateFlow<List<ChatMessage>>(emptyList())
     val messages: StateFlow<List<ChatMessage>> = _messages.asStateFlow()
@@ -118,27 +119,27 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error.asStateFlow()
 
-    init {
-        viewModelScope.launch {
-            _messages.value = ChatStore.load(getApplication())
-        }
+    private val initialLoad = viewModelScope.launch {
+        _messages.value = ChatStore.load(getApplication())
     }
 
     fun send(text: String, imagePaths: List<String>) {
         if (text.isBlank() && imagePaths.isEmpty()) return
         if (_loading.value) return
+        _loading.value = true
         viewModelScope.launch {
-            val settings = settingsRepository.get()
-            if (settings.apiKey.isBlank() && settings.nanoApiKey.isBlank()) {
-                _error.value = com.nutrilens.app.ai.NO_KEY_ERROR
-                return@launch
-            }
-            val userMessage = ChatMessage(role = "user", text = text, imagePaths = imagePaths)
-            _messages.value = _messages.value + userMessage
-            ChatStore.append(getApplication(), userMessage)
-            _loading.value = true
-            _error.value = null
             try {
+                initialLoad.join()
+                val settings = settingsRepository.get()
+                if (settings.apiKey.isBlank() && settings.nanoApiKey.isBlank()) {
+                    _error.value = com.nutrilens.app.ai.NO_KEY_ERROR
+                    return@launch
+                }
+                val userMessage = ChatMessage(role = "user", text = text, imagePaths = imagePaths)
+                _messages.value = _messages.value + userMessage
+                ChatStore.append(getApplication(), userMessage)
+                _error.value = null
+                val today = LocalDate.now().toString()
                 val mealsToday = mealRepository.mealsOn(today)
                 val weight = mealRepository.getLatestWeight()
                 val fatPercent = database.latestFatPercent()
@@ -156,7 +157,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         mealsToday.sumOf { it.protein }, mealsToday.sumOf { it.fat }, mealsToday.sumOf { it.carbs }
                     ),
                     macroGoals = Triple(goals.protein, goals.fat, goals.carbs),
-                    recentDays = recentDaysSummary(),
+                    recentDays = recentDaysSummary(today),
                     weightKg = weight
                 )
                 // В модель уходят только последние реплики, а фото — только у самых
@@ -164,42 +165,42 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 // снимками, ответы дорожали и замедлялись с каждым фото.
                 val window = _messages.value.takeLast(CHAT_HISTORY_LIMIT)
                     .dropWhile { it.role != "user" }
-                val history = window.mapIndexed { index, msg ->
-                    val withImages = index >= window.size - CHAT_IMAGE_TURNS
-                    GeminiTools.ChatTurn(
-                        role = msg.role,
-                        text = if (!withImages && msg.imagePaths.isNotEmpty() && msg.text.isBlank()) {
-                            "[фото еды из прошлых сообщений]"
-                        } else msg.text,
-                        imagesBase64 = if (!withImages) emptyList() else msg.imagePaths.mapNotNull { path ->
-                            runCatching {
-                                Base64.encodeToString(
-                                    ImagePrep.readBytes(File(path)),
-                                    Base64.NO_WRAP
-                                )
-                            }.getOrNull()
-                        }
-                    )
+                val reply = withContext(Dispatchers.IO) {
+                    val history = window.mapIndexed { index, msg ->
+                        val withImages = index >= window.size - CHAT_IMAGE_TURNS
+                        GeminiTools.ChatTurn(
+                            role = msg.role,
+                            text = if (!withImages && msg.imagePaths.isNotEmpty() && msg.text.isBlank()) {
+                                "[фото еды из прошлых сообщений]"
+                            } else msg.text,
+                            imagesBase64 = if (!withImages) emptyList() else msg.imagePaths.mapNotNull { path ->
+                                runCatching {
+                                    Base64.encodeToString(
+                                        ImagePrep.readBytes(File(path)),
+                                        Base64.NO_WRAP
+                                    )
+                                }.getOrNull()
+                            }
+                        )
+                    }
+                    chatWithCascade(settings, system, history)
                 }
-                android.util.Log.d(
-                    "NutriChat",
-                    "send: history=${history.size} roles=${history.joinToString { it.role }}"
-                )
-                val reply = chatWithCascade(settings, system, history)
-                android.util.Log.d("NutriChat", "reply len=${reply.length}")
                 val modelMessage = ChatMessage(role = "model", text = reply)
                 _messages.value = _messages.value + modelMessage
                 ChatStore.append(getApplication(), modelMessage)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 android.util.Log.e("NutriChat", "chat failed", e)
                 _error.value = e.message ?: "Не удалось получить ответ"
+            } finally {
+                _loading.value = false
             }
-            _loading.value = false
         }
     }
 
     /** Три прошлых дня одной строкой на день — память диетолога о рационе. */
-    private suspend fun recentDaysSummary(): String {
+    private suspend fun recentDaysSummary(today: String): String {
         val end = LocalDate.parse(today).minusDays(1)
         val start = end.minusDays(2)
         val meals = database.mealDao().mealsBetween(start.toString(), end.toString())
@@ -211,21 +212,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearChat() {
+        if (_loading.value) return
+        _loading.value = true
         viewModelScope.launch {
-            ChatStore.clear(getApplication())
-            _messages.value = ChatStore.load(getApplication())
+            try {
+                initialLoad.join()
+                ChatStore.clear(getApplication())
+                _messages.value = ChatStore.load(getApplication())
+            } finally {
+                _loading.value = false
+            }
         }
     }
 }
-
-private fun Context.copyToChatImage(uri: Uri): String? = runCatching {
-    val dir = File(filesDir, "chat_images").apply { mkdirs() }
-    val file = File(dir, "chat_${System.currentTimeMillis()}_${Random.nextInt(100_000)}.jpg")
-    contentResolver.openInputStream(uri)?.use { input ->
-        file.outputStream().use { output -> input.copyTo(output) }
-    }
-    file.absolutePath
-}.getOrNull()
 
 @Composable
 fun ChatScreen(
@@ -238,6 +237,7 @@ fun ChatScreen(
     val error by viewModel.error.collectAsStateWithLifecycle()
 
     var inputText by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
     var attachments by remember { mutableStateOf<List<String>>(emptyList()) }
 
     // Вопрос, заданный с экрана «Помощник», отправляется сразу (один раз).
@@ -289,7 +289,7 @@ fun ChatScreen(
                     maxLines = 1
                 )
             }
-            IconButton(onClick = viewModel::clearChat) {
+            IconButton(onClick = viewModel::clearChat, enabled = !loading) {
                 Icon(
                     Icons.Outlined.DeleteOutline,
                     contentDescription = "Очистить чат",
@@ -344,7 +344,10 @@ fun ChatScreen(
                                 .clip(RoundedCornerShape(Radius.Small))
                         )
                         IconButton(
-                            onClick = { attachments = attachments - path },
+                            onClick = {
+                                attachments = attachments - path
+                                scope.launch(Dispatchers.IO) { File(path).delete() }
+                            },
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
                                 .size(24.dp)
@@ -510,12 +513,25 @@ private fun ChatInputBar(
 ) {
     val context = LocalContext.current
     val c = NutriTheme.colors
+    val scope = rememberCoroutineScope()
+    var preparing by remember { mutableStateOf(false) }
     val pickLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? ->
         if (uri != null) {
-            val path = context.copyToChatImage(uri)
-            if (path != null) onAttach(listOf(path))
+            preparing = true
+            scope.launch {
+                try {
+                    val file = withContext(Dispatchers.IO) { ImagePrep.attachment(context, uri, "chat_images") }
+                    onAttach(listOf(file.absolutePath))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    android.widget.Toast.makeText(context, "Не удалось подготовить фото", android.widget.Toast.LENGTH_SHORT).show()
+                } finally {
+                    preparing = false
+                }
+            }
         }
     }
     val barShape = RoundedCornerShape(28.dp)
@@ -532,7 +548,7 @@ private fun ChatInputBar(
             verticalAlignment = Alignment.Bottom,
             modifier = Modifier.padding(6.dp)
         ) {
-            IconButton(onClick = {
+            IconButton(enabled = !preparing, onClick = {
                 pickLauncher.launch(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                 )
@@ -558,7 +574,7 @@ private fun ChatInputBar(
                 ),
                 maxLines = 4
             )
-            val enabled = canSend && !loading
+            val enabled = canSend && !loading && !preparing
             val sendInteraction = remember { MutableInteractionSource() }
             val sendAlpha by animateFloatAsState(if (enabled) 1f else 0.4f, tween(Motion.Medium), label = "sendAlpha")
             Surface(

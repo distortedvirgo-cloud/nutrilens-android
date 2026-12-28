@@ -47,6 +47,18 @@ object ChatStore {
     }
 
     suspend fun clear(context: Context) = withContext(Dispatchers.IO) {
-        file(context).delete()
+        val paths = load(context).flatMap { it.imagePaths }.distinct()
+        val history = file(context)
+        if (!history.exists() || !history.delete()) return@withContext
+        val chatDir = File(context.filesDir, "chat_images").canonicalFile
+        val photosDir = File(context.filesDir, "photos").canonicalFile
+        paths.forEach { path ->
+            runCatching {
+                val image = File(path).canonicalFile
+                val dir = image.parentFile ?: return@runCatching
+                val restored = dir.parentFile == photosDir && dir.name.startsWith("restore-")
+                if (dir == chatDir || restored) image.delete()
+            }
+        }
     }
 }

@@ -79,8 +79,14 @@ object RecipeImporter {
                         RecipeAi.extract(settings, prepared.input)
                     }
                     // Обложка — кадр с готовым блюдом, который назвал ИИ; иначе запасная или превью ссылки.
-                    val best = prepared.frameFrom?.let { src -> runCatching { videoFrame(app, src, coverTime) }.getOrNull() }
+                    val best = prepared.frameFrom?.let { src ->
+                        runCatching { videoFrame(app, src, coverTime) }.getOrNull()
+                            ?: if (coverTime != null) runCatching { videoFrame(app, src, null) }.getOrNull() else null
+                    }
                     draft.copy(cover = best ?: prepared.cover ?: draft.cover)
+                } catch (e: Exception) {
+                    prepared.cover?.removePrefix("file:")?.let { File(it).delete() }
+                    throw e
                 } finally {
                     (prepared.frameFrom as? File)?.delete()
                 }
@@ -127,8 +133,21 @@ object RecipeImporter {
 
     fun fromPhotos(context: Context, uris: List<Uri>) = run(context, "photo") {
         val dir = File(context.filesDir, "recipes/${UUID.randomUUID()}")
-        val files = uris.take(4).mapIndexed { i, uri -> ImagePrep.process(context, uri, File(dir, "$i")).full }
-        Prepared(RecipeAi.Input(kind = "photo", imagesJpeg = files.map { it.readBytes() }), cover = files.firstOrNull()?.let { "file:${it.absolutePath}" })
+        try {
+            val files = uris.take(4).map { uri -> ImagePrep.process(context, uri, dir) }
+            val images = files.map { it.full.readBytes() }
+            files.forEachIndexed { index, image ->
+                image.thumb.delete()
+                if (index > 0) image.full.delete()
+            }
+            Prepared(
+                RecipeAi.Input(kind = "photo", imagesJpeg = images),
+                cover = files.firstOrNull()?.let { "file:" + it.full.absolutePath }
+            )
+        } catch (e: Exception) {
+            dir.deleteRecursively()
+            throw e
+        }
     }
 
     /** Размер видео в байтах — проверка лимита до запуска разбора. */
@@ -145,8 +164,7 @@ object RecipeImporter {
         val type = if (compressed) "video/mp4" else context.contentResolver.getType(uri) ?: "video/mp4"
         // Gemini знает .mov как video/mov; NanoGPT принимает любой видеоформат.
         val mime = if (type == "video/quicktime") "video/mov" else type
-        val cover = runCatching { videoFrame(context, uri, null) }.getOrNull()
-        Prepared(RecipeAi.Input(kind = "video", video = bytes to mime), cover = cover, frameFrom = uri)
+        Prepared(RecipeAi.Input(kind = "video", video = bytes to mime), frameFrom = uri)
     }
 
     /** Кадр ролика на секунде at (по умолчанию ~1,2 с) — обложка рецепта. src — Uri или File. */

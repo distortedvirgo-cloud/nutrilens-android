@@ -24,6 +24,8 @@ import com.nutrilens.app.notifications.NotificationHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.time.LocalDate
 
 /** Снимок дня для виджетов: одно чтение БД на обновление. */
@@ -119,27 +121,36 @@ internal object WidgetSupport {
         return bmp
     }
 
-    /** Общая схема обновления: читаем данные в IO и раздаём всем экземплярам. */
+    private val updateLock = Mutex()
+    private val renderers: Map<Class<out AppWidgetProvider>, (Context, WidgetDay) -> RemoteViews> = mapOf(
+        CaloriesWidgetProvider::class.java to CaloriesWidgetProvider.Companion::build,
+        TodayWidgetProvider::class.java to TodayWidgetProvider.Companion::build,
+        WaterWidgetProvider::class.java to WaterWidgetProvider.Companion::build
+    )
+
+    /** Одна загрузка на все установленные виджеты. Лаунчер может запросить только свои экземпляры. */
     fun update(
         context: Context,
-        provider: Class<out AppWidgetProvider>,
+        provider: Class<out AppWidgetProvider>? = null,
         ids: IntArray? = null,
-        build: suspend (Context) -> RemoteViews,
         onDone: () -> Unit = {}
     ) {
-        val appContext = context.applicationContext
-        val manager = AppWidgetManager.getInstance(appContext)
-        val targets = ids ?: manager.getAppWidgetIds(ComponentName(appContext, provider))
-        if (targets.isEmpty()) {
-            onDone()
-            return
-        }
+        val app = context.applicationContext
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                val views = build(appContext)
-                targets.forEach { manager.updateAppWidget(it, views) }
-            } catch (_: Exception) {
-                // Виджет не должен ронять приложение — поправит следующее обновление.
+                updateLock.withLock {
+                    val manager = AppWidgetManager.getInstance(app)
+                    var snapshot: WidgetDay? = null
+                    for ((type, render) in renderers) {
+                        if (provider != null && provider != type) continue
+                        val targets = ids ?: manager.getAppWidgetIds(ComponentName(app, type))
+                        if (targets.isEmpty()) continue
+                        val day = snapshot ?: load(app).also { snapshot = it }
+                        runCatching { manager.updateAppWidget(targets, render(app, day)) }
+                    }
+                }
+            } catch (e: Exception) {
+                android.util.Log.w("WidgetSupport", "Не удалось обновить виджеты", e)
             } finally {
                 onDone()
             }

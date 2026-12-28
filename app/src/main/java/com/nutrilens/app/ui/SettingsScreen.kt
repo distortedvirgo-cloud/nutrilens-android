@@ -7,8 +7,6 @@ import kotlin.math.roundToInt
 import androidx.compose.foundation.layout.Box
 import androidx.compose.material3.TimePickerDefaults
 import androidx.compose.material.icons.rounded.Schedule
-import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BatteryChargingFull
@@ -27,8 +25,6 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.PowerManager
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -59,7 +55,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,13 +72,14 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.nutrilens.app.BuildConfig
+import com.nutrilens.app.NutriLensApplication
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import com.nutrilens.app.ai.GeminiApi
 import com.nutrilens.app.ai.NANO_MODEL_SENIOR
 import com.nutrilens.app.ai.NanoGptApi
 import com.nutrilens.app.bg.ReminderSync
-import com.nutrilens.app.data.Backup
 import com.nutrilens.app.data.aiProvider
-import com.nutrilens.app.data.hasAnyAiKey
 import com.nutrilens.app.data.NutriLensDatabase
 import com.nutrilens.app.data.SettingsEntity
 import com.nutrilens.app.data.SettingsRepository
@@ -96,12 +92,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import java.time.LocalDate
 
 sealed class UpdateUiState {
     object Idle : UpdateUiState()
     object Checking : UpdateUiState()
-    data class Available(val release: ReleaseInfo) : UpdateUiState()
+    data class Available(val release: ReleaseInfo, val needsPermission: Boolean = false) : UpdateUiState()
     data class Downloading(val percent: Int) : UpdateUiState()
     data class Done(val message: String) : UpdateUiState()
 }
@@ -118,57 +113,35 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     private val _updateState = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
     val updateState: StateFlow<UpdateUiState> = _updateState.asStateFlow()
 
-    private val _dataMessage = MutableStateFlow<String?>(null)
-    val dataMessage: StateFlow<String?> = _dataMessage.asStateFlow()
-
-    // ---- Резервные копии ----
-    suspend fun buildExport(): String = Backup.exportJson(appContext, database)
-
-    fun reportExportResult(ok: Boolean) {
-        _dataMessage.value = if (ok) "Резервная копия сохранена ✅"
-        else "Не удалось сохранить файл"
-    }
-
-    fun importFrom(json: String) {
-        viewModelScope.launch {
-            try {
-                Backup.importJson(appContext, database, json)
-                _dataMessage.value = "Данные импортированы ✅"
-            } catch (e: Exception) {
-                _dataMessage.value = "Ошибка импорта: ${e.message?.take(120)}"
-            }
-        }
-    }
-
     // ---- ИИ ----
-    fun setApiKey(value: String) = update { it.copy(apiKey = value) }
+    fun setApiKey(value: String) = edit("apiKey") { it.copy(apiKey = value) }
 
     // ---- NanoGPT ----
-    fun setNanoApiKey(value: String) = update { it.copy(nanoApiKey = value) }
-    fun setNanoApiEndpoint(value: String) = update { it.copy(nanoApiEndpoint = value) }
+    fun setNanoApiKey(value: String) = edit("nanoApiKey") { it.copy(nanoApiKey = value) }
+    fun setNanoApiEndpoint(value: String) = edit("nanoApiEndpoint") { it.copy(nanoApiEndpoint = value) }
     fun setAnalysisMode(value: String) = update { it.copy(analysisMode = value) }
 
     // ---- Цели ----
-    fun setDailyGoal(value: Double) = update { it.copy(dailyGoal = value) }
-    fun setProteinGoal(value: Double?) = update { it.copy(proteinGoal = value) }
-    fun setFatGoal(value: Double?) = update { it.copy(fatGoal = value) }
-    fun setCarbsGoal(value: Double?) = update { it.copy(carbsGoal = value) }
+    fun setDailyGoal(value: Double) = edit("dailyGoal") { it.copy(dailyGoal = value) }
+    fun setProteinGoal(value: Double?) = edit("proteinGoal") { it.copy(proteinGoal = value) }
+    fun setFatGoal(value: Double?) = edit("fatGoal") { it.copy(fatGoal = value) }
+    fun setCarbsGoal(value: Double?) = edit("carbsGoal") { it.copy(carbsGoal = value) }
 
     // ---- Профиль ----
-    fun setUserContext(value: String) = update { it.copy(userContext = value) }
+    fun setUserContext(value: String) = edit("userContext") { it.copy(userContext = value) }
 
     // ---- Лидерборд ----
-    fun setLeaderboardNickname(value: String) = update { it.copy(leaderboardNickname = value) }
+    fun setLeaderboardNickname(value: String) = edit("leaderboardNickname") { it.copy(leaderboardNickname = value) }
 
     // ---- Напоминания ----
-    fun setBreakfastReminderEnabled(value: Boolean) = update { it.copy(breakfastReminderEnabled = value) }
-    fun setLunchReminderEnabled(value: Boolean) = update { it.copy(lunchReminderEnabled = value) }
-    fun setDinnerReminderEnabled(value: Boolean) = update { it.copy(dinnerReminderEnabled = value) }
-    fun setWaterReminderEnabled(value: Boolean) = update { it.copy(waterReminderEnabled = value) }
-    fun setWeighInReminderEnabled(value: Boolean) = update { it.copy(weighInReminderEnabled = value) }
+    fun setBreakfastReminderEnabled(value: Boolean) = update(reminder = true) { it.copy(breakfastReminderEnabled = value) }
+    fun setLunchReminderEnabled(value: Boolean) = update(reminder = true) { it.copy(lunchReminderEnabled = value) }
+    fun setDinnerReminderEnabled(value: Boolean) = update(reminder = true) { it.copy(dinnerReminderEnabled = value) }
+    fun setWaterReminderEnabled(value: Boolean) = update(reminder = true) { it.copy(waterReminderEnabled = value) }
+    fun setWeighInReminderEnabled(value: Boolean) = update(reminder = true) { it.copy(weighInReminderEnabled = value) }
 
     fun setReminderTime(kind: ReminderKind, time: String) {
-        update {
+        update(reminder = true) {
             when (kind) {
                 ReminderKind.BREAKFAST -> it.copy(breakfastTime = time)
                 ReminderKind.LUNCH -> it.copy(lunchTime = time)
@@ -177,14 +150,15 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun setWaterIntervalMinutes(value: Int) = update { it.copy(waterIntervalMinutes = value) }
+    fun setWaterIntervalMinutes(value: Int) = edit("waterIntervalMinutes") { it.copy(waterIntervalMinutes = value) }
 
-    fun setUpdateRepo(value: String) = update { it.copy(updateRepo = value) }
+    fun setUpdateRepo(value: String) = edit("updateRepo") { it.copy(updateRepo = value) }
 
     fun checkUpdates() {
         viewModelScope.launch {
             _updateState.value = UpdateUiState.Checking
             try {
+                savePending()
                 val repo = settingsRepository.get().updateRepo
                 val release = UpdateChecker.checkLatest(repo)
                 _updateState.value = when {
@@ -202,15 +176,20 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun checkInstallPermission() {
+        val state = _updateState.value as? UpdateUiState.Available ?: return
+        if (state.needsPermission && UpdateChecker.canInstall(appContext)) {
+            _updateState.value = state.copy(needsPermission = false)
+        }
+    }
+
     fun downloadAndInstall() {
         val release = (_updateState.value as? UpdateUiState.Available)?.release ?: return
         viewModelScope.launch {
             try {
                 if (!UpdateChecker.canInstall(appContext)) {
                     UpdateChecker.openInstallUnknownAppsSettings(appContext)
-                    _updateState.value = UpdateUiState.Done(
-                        "Разрешите установку из этого источника и нажмите кнопку ещё раз"
-                    )
+                    _updateState.value = UpdateUiState.Available(release, needsPermission = true)
                     return@launch
                 }
                 _updateState.value = UpdateUiState.Downloading(0)
@@ -240,31 +219,50 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     fun runDiagnostics() {
         viewModelScope.launch {
             _diagnostics.value = "Проверяю…"
+            savePending()
             val settings = settingsRepository.get()
-            _diagnostics.value = if (settings.nanoApiKey.isNotBlank()) {
-                NanoGptApi.diagnose(
-                    settings.nanoApiKey,
-                    settings.nanoApiEndpoint,
-                    NANO_MODEL_SENIOR
-                )
-            } else if (settings.apiKey.isNotBlank()) {
-                // Ключ только от Gemini: проверяем прямой доступ к её API.
-                try {
-                    GeminiApi(settings.apiKey).checkConnection()
-                } catch (e: Exception) {
-                    "СБОЙ — ${e.message?.take(160)}"
+            _diagnostics.value = try {
+                when {
+                    settings.aiProvider == "nanogpt" && settings.nanoApiKey.isBlank() -> "Укажите ключ NanoGPT в Профиле"
+                    settings.aiProvider == "nanogpt" -> NanoGptApi.diagnose(
+                        settings.nanoApiKey, settings.nanoApiEndpoint, NANO_MODEL_SENIOR
+                    )
+                    settings.apiKey.isBlank() -> "Укажите ключ Gemini в Профиле"
+                    else -> GeminiApi(settings.apiKey).checkConnection()
                 }
-            } else {
-                "Ключи ИИ не заданы — укажите NanoGPT или Gemini в настройках"
+            } catch (e: Exception) {
+                "СБОЙ — ${e.message?.take(160)}"
             }
         }
     }
 
-    /** Сохраняет настройки и синхронизирует напоминания после каждого изменения. */
-    private fun update(transform: (SettingsEntity) -> SettingsEntity) {
-        viewModelScope.launch {
+    private val appScope = getApplication<NutriLensApplication>().appScope
+    private val pending = linkedMapOf<String, (SettingsEntity) -> SettingsEntity>()
+    private var saveJob: Job? = null
+
+    // Сохраняем последние значения полей вместе, даже если экран уже закрыт.
+    private fun edit(field: String, transform: (SettingsEntity) -> SettingsEntity) {
+        pending[field] = transform
+        saveJob?.cancel()
+        saveJob = appScope.launch {
+            delay(350)
+            saveJob = null
+            savePending()
+        }
+    }
+
+    private suspend fun savePending() {
+        if (pending.isEmpty()) return
+        val changes = pending.toMap()
+        pending.clear()
+        settingsRepository.update { current -> changes.values.fold(current) { value, change -> change(value) } }
+        if ("waterIntervalMinutes" in changes) ReminderSync.sync(appContext)
+    }
+
+    private fun update(reminder: Boolean = false, transform: (SettingsEntity) -> SettingsEntity) {
+        appScope.launch {
             settingsRepository.update(transform)
-            ReminderSync.sync(appContext)
+            if (reminder) ReminderSync.sync(appContext)
         }
     }
 }
@@ -292,46 +290,12 @@ fun SettingsScreen(
     }
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
-    val dataMessage by viewModel.dataMessage.collectAsStateWithLifecycle()
     val diagnostics by viewModel.diagnostics.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
 
     var timePickerFor by remember { mutableStateOf<ReminderKind?>(null) }
 
-    val exportLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/json")
-    ) { uri ->
-        if (uri != null) {
-            scope.launch {
-                val ok = runCatching {
-                    val json = viewModel.buildExport()
-                    context.contentResolver.openOutputStream(uri)?.use { stream ->
-                        stream.write(json.toByteArray(Charsets.UTF_8))
-                    } ?: error("нет доступа к файлу")
-                }.isSuccess
-                viewModel.reportExportResult(ok)
-            }
-        }
-    }
-    val importLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            scope.launch {
-                val json = runCatching {
-                    context.contentResolver.openInputStream(uri)?.use { stream ->
-                        stream.readBytes().decodeToString()
-                    }
-                }.getOrNull()
-                if (json == null) {
-                    viewModel.reportExportResult(false)
-                } else {
-                    viewModel.importFrom(json)
-                }
-            }
-        }
-    }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { viewModel.checkInstallPermission() }
 
     Column(
         modifier = Modifier
@@ -354,7 +318,7 @@ fun SettingsScreen(
             ) {
                 SettingsSectionTitle(Icons.Rounded.AutoAwesome, "Нейросеть", MaterialTheme.colorScheme.primary)
                 val provider = settings.aiProvider
-                if (!settings.hasAnyAiKey) {
+                if (if (provider == "nanogpt") settings.nanoApiKey.isBlank() else settings.apiKey.isBlank()) {
                     Text(
                         text = "Ключ ещё не добавлен — без него ИИ не посчитает калории. Выберите сервис, получите ключ по ссылке и вставьте его ниже.",
                         style = MaterialTheme.typography.bodyMedium,
@@ -379,7 +343,7 @@ fun SettingsScreen(
                     )
                     SettingsTextField(
                         initial = settings.apiKey,
-                        label = "Ключ Gemini — запасной (необязательно)",
+                        label = "Ключ Gemini (для режима Gemini)",
                         onCommit = viewModel::setApiKey,
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardType = KeyboardType.Password
@@ -395,14 +359,14 @@ fun SettingsScreen(
                     GetKeyLink("gemini")
                     SettingsTextField(
                         initial = settings.nanoApiKey,
-                        label = "Ключ NanoGPT — запасной (необязательно)",
+                        label = "Ключ NanoGPT (для режима NanoGPT)",
                         onCommit = viewModel::setNanoApiKey,
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardType = KeyboardType.Password
                     )
                 }
                 Text(
-                    text = "Ключи хранятся только на этом устройстве. Запасной ключ подхватывается, если основной сервис не ответил.",
+                    text = "Анализ использует ключ выбранного сервиса. В NanoGPT при недоступности Gemini 3.8 Flash запрос может перейти к GPT-6.1 Terra. Ключи исключены из экспорта.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -635,6 +599,9 @@ fun SettingsScreen(
                             )
                         }
                         Spacer(Modifier.height(8.dp))
+                        if (u.needsPermission) {
+                            Text("Разрешите установку приложений из NutriLens и повторите загрузку.")
+                        }
                         GlowButton(
                             text = "Скачать и установить",
                             onClick = viewModel::downloadAndInstall,
@@ -679,34 +646,7 @@ fun SettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 SettingsSectionTitle(Icons.Rounded.Storage, "Данные", macroPalette().carbs)
-                Text(
-                    "Резервная копия в JSON: дневник, вес, вода, настройки, избранное",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SoftButton(
-                        text = "Экспорт",
-                        icon = Icons.Rounded.Upload,
-                        onClick = {
-                            exportLauncher.launch("nutrilens_backup_${LocalDate.now()}.json")
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-                    SoftButton(
-                        text = "Импорт",
-                        icon = Icons.Rounded.Download,
-                        onClick = { importLauncher.launch(arrayOf("application/json")) },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-                dataMessage?.let { message ->
-                    Text(
-                        message,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
+                BackupControls()
             }
         }
         }
@@ -728,7 +668,7 @@ fun SettingsScreen(
             Text(
                 message,
                 style = MaterialTheme.typography.bodySmall,
-                color = if (message.startsWith("Проверяю") || message.contains("OK")) {
+                color = if (message.startsWith("Проверяю") || (message.contains("OK") && !message.contains("СБОЙ"))) {
                     MaterialTheme.colorScheme.primary
                 } else {
                     MaterialTheme.colorScheme.error
@@ -924,8 +864,7 @@ private fun SettingsNumberField(
             val normalized = new.trim().replace(",", ".")
             when {
                 normalized.isEmpty() -> onEmpty?.invoke()
-                normalized.toDoubleOrNull() != null -> onValid(normalized.toDouble())
-                else -> Unit // невалидный ввод — просто держим в поле, не сохраняем
+                else -> normalized.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 }?.let(onValid)
             }
         },
         modifier = modifier,

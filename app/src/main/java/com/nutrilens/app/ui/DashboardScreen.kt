@@ -282,6 +282,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val _waterMl = MutableStateFlow(0)
     val waterMl: StateFlow<Int> = _waterMl.asStateFlow()
+    private val _waterNorm = MutableStateFlow(waterNormaMl(null, false))
+    val waterNorm = _waterNorm.asStateFlow()
 
     private val _lastWeight = MutableStateFlow<Double?>(null)
     val lastWeight: StateFlow<Double?> = _lastWeight.asStateFlow()
@@ -338,10 +340,12 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     init {
         viewModelScope.launch {
-            combine(_selectedDate, database.observeChanges("water", "workouts")) { date, _ -> date }
+            combine(_selectedDate, database.observeChanges("water", "workouts", "weights")) { date, _ -> date }
                 .collectLatest { date ->
                     _waterMl.value = mealRepository.getWaterMl(date.toString())
                     _workoutDone.value = mealRepository.getWorkoutDone(date.toString())
+                    val weight = database.weightDao().latestOnOrBefore(date.toString())?.weight
+                    _waterNorm.value = waterNormaMl(weight, _workoutDone.value)
                 }
         }
         viewModelScope.launch {
@@ -503,6 +507,7 @@ fun DashboardScreen(
     val selectedDate by viewModel.selectedDate.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val waterMl by viewModel.waterMl.collectAsStateWithLifecycle()
+    val waterNorm by viewModel.waterNorm.collectAsStateWithLifecycle()
     val lastWeight by viewModel.lastWeight.collectAsStateWithLifecycle()
     val fatPercent by viewModel.fatPercent.collectAsStateWithLifecycle()
     val daysSince by viewModel.daysSinceLastWeight.collectAsStateWithLifecycle()
@@ -758,7 +763,7 @@ fun DashboardScreen(
             Box(Modifier.introIn(4, introDone)) {
                 VitalsRow(
                     waterMl = waterMl,
-                    waterNormMl = waterNormaMl(lastWeight, workoutDone),
+                    waterNormMl = waterNorm,
                     lastWeight = lastWeight,
                     daysSinceWeight = daysSince,
                     onAddWater = {
@@ -1627,8 +1632,8 @@ private fun MealDetailsDialog(
     val canCorrect = (m.date == LocalDate.now().toString() ||
         m.date == LocalDate.now().minusDays(1).toString()) && !refining
     val photos = remember(meal.images) {
-        meal.images.groupBy { it.sortIndex }.toSortedMap().values.mapNotNull { variants ->
-            variants.firstOrNull { it.kind == "FULL" } ?: variants.firstOrNull { it.kind == "THUMB" }
+        meal.images.groupBy { it.sortIndex }.toSortedMap().values.flatMap { variants ->
+            variants.filter { it.kind == "FULL" }.ifEmpty { variants.filter { it.kind == "THUMB" } }
         }
     }
     var favoriteAdded by remember(m.id) { mutableStateOf(isFavorite) }

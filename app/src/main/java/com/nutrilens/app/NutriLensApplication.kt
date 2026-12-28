@@ -1,6 +1,8 @@
 package com.nutrilens.app
 
 import android.app.Application
+import com.nutrilens.app.bg.AnalysisScheduler
+import com.nutrilens.app.bg.BackupWorker
 import com.nutrilens.app.bg.ReminderSync
 import com.nutrilens.app.notifications.NotificationHelper
 import kotlinx.coroutines.CoroutineScope
@@ -15,7 +17,11 @@ class NutriLensApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         NotificationHelper.ensureChannels(this)
-        appScope.launch {
+        BackupWorker.schedule(this)
+        appScope.launch(Dispatchers.IO) {
+            AnalysisScheduler.recoverPending(this@NutriLensApplication)
+        }
+        appScope.launch(Dispatchers.IO) {
             ReminderSync.sync(this@NutriLensApplication)
         }
     }

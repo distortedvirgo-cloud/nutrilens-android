@@ -47,9 +47,10 @@ suspend fun analyzeMealCascade(
         imagesJpeg, settings.userContext, userNote, recentMealsContext, currentResultContext
     )
 
+    val nanoPhotos by lazy { ImagePrep.fitNanoRequest(imagesJpeg) }
     suspend fun nano(model: String): MealAnalysisResult = NanoGptApi.analyzeMeal(
         settings.nanoApiKey, settings.nanoApiEndpoint, model,
-        imagesJpeg, settings.userContext, userNote, recentMealsContext, currentResultContext
+        nanoPhotos, settings.userContext, userNote, recentMealsContext, currentResultContext
     )
 
     // Полный разбор младшей моделью; пустая форма ответа или сбой — откат на старшую.
@@ -68,7 +69,7 @@ suspend fun analyzeMealCascade(
         "nanogpt" -> {
             if (!hasNano) throw RuntimeException(NO_NANO_KEY_ERROR)
             // Без фото оценивать сложность «на глаз» нечего — сразу младшая модель, без лишнего запроса.
-            val complexity = if (imagesJpeg.isEmpty()) 1 else estimateComplexity(settings, imagesJpeg, userNote)
+            val complexity = if (imagesJpeg.isEmpty()) 1 else estimateComplexity(settings, nanoPhotos, userNote)
             when {
                 // Роутер не ответил — младшая модель с откатом на старшую.
                 complexity == null -> juniorThenSenior()

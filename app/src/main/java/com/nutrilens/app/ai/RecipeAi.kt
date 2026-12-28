@@ -332,7 +332,8 @@ object RecipeAi {
         // Ролик не скачался на телефон — NanoGPT может скачать его по ссылке сам; Gemini по URL видео не берёт.
         val direct = if (withVideo && yt == null && file == null && settings.aiProvider != "gemini") src.videoUrl.ifBlank { null } else null
         val p = prompt(src, yt != null || file != null || direct != null)
-        val images = src.imagesJpeg.map { Base64.encodeToString(it, Base64.NO_WRAP) }
+        val jpeg = if (settings.aiProvider == "gemini") src.imagesJpeg else ImagePrep.fitNanoRequest(src.imagesJpeg)
+        val images = jpeg.map { Base64.encodeToString(it, Base64.NO_WRAP) }
         if (settings.aiProvider == "gemini") {
             val body = buildJsonObject {
                 putJsonArray("contents") {
