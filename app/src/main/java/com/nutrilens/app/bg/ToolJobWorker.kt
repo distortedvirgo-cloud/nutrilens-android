@@ -9,11 +9,11 @@ import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.nutrilens.app.ai.GeminiTools
-import com.nutrilens.app.ai.NanoGptHttpException
 import kotlinx.coroutines.CancellationException
 import com.nutrilens.app.ai.ImagePrep
 import com.nutrilens.app.ai.buildRecentMealsContext
 import com.nutrilens.app.ai.mealJson
+import com.nutrilens.app.ai.withAiAttempt
 import com.nutrilens.app.data.NutriLensDatabase
 import com.nutrilens.app.data.SettingsEntity
 import com.nutrilens.app.data.SettingsRepository
@@ -44,15 +44,7 @@ class ToolJobWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         if (job.status == "DONE") return Result.success()
         if (job.status == "FAILED") return Result.failure()
 
-        val settings = SettingsRepository(db.settingsDao()).get()
-        if (settings.apiKey.isBlank() && settings.nanoApiKey.isBlank()) {
-            val msg = "Не задан ключ Gemini или NanoGPT — укажите его в настройках"
-            jobRepo.markFailed(jobId, msg)
-            postFailureNotification(jobId, job.kind, msg)
-            return Result.failure()
-        }
-
-        jobRepo.markRunning(jobId)
+        val attempt = AiWorkAttempt(job.status) { jobRepo.claimFirstPost(jobId) }
         NotificationHelper.post(
             applicationContext,
             NotificationHelper.CHANNEL_ANALYSIS,
@@ -66,32 +58,24 @@ class ToolJobWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         )
 
         return try {
+            attempt.requireQueued()
+            val settings = SettingsRepository(db.settingsDao()).get()
+            check(settings.apiKey.isNotBlank() || settings.nanoApiKey.isNotBlank()) {
+                "Не задан ключ Gemini или NanoGPT — укажите его в настройках"
+            }
             val input = JSONObject(job.input)
-            val result = runTool(db, settings, job.kind, input)
-            jobRepo.markDone(jobId, result)
+            val result = withAiAttempt(attempt::beforeFirstPost) { runTool(db, settings, job.kind, input) }
+            if (!jobRepo.markDone(jobId, result)) return Result.success()
             runCatching { postDoneNotification(jobId, job.kind, result) }
             Result.success()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            var error = e.message ?: e.javaClass.simpleName
-            val lower = error.lowercase()
-            // Типичные сетевые сбои в фоне = телефон режет сеть фоновому процессу.
-            if (lower.contains("dns") || lower.contains("сети") || lower.contains("таймаут")) {
-                error += " · Фон ограничен телефоном? Дайте NutriLens «работу без ограничений» (Настройки → Фоновая работа)"
-            }
-            val nonRetryable = (e is NanoGptHttpException && e.permanent) ||
-                error.startsWith(com.nutrilens.app.ai.GeminiTransport.DAILY_LIMIT_ERROR) ||
-                lower.contains("http 400") ||
-                lower.contains("http 403") ||
-                lower.contains("ключ")
-            if (!nonRetryable && runAttemptCount < 2) {
-                Result.retry()
-            } else {
-                jobRepo.markFailed(jobId, error)
-                postFailureNotification(jobId, job.kind, error)
-                Result.failure()
-            }
+            if (attempt.shouldRetry(e, runAttemptCount)) return Result.retry()
+            val error = e.message ?: e.javaClass.simpleName
+            if (!jobRepo.markFailed(jobId, error, attempt.expectedStatus)) return Result.success()
+            postFailureNotification(jobId, job.kind, error)
+            Result.failure()
         }
     }
 

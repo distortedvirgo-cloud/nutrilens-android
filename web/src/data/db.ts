@@ -129,6 +129,10 @@ export interface Job {
   error: string | null
   /** Уточнение уже записанного блюда: id блюда и текст правки. */
   refineMealId?: string
+  /** Номер отправки защищает от устаревшего ответа после ручного повтора. */
+  attempt?: string
+  startedAt?: number
+  withLock?: boolean
 }
 
 export interface ChatMessage {
@@ -506,18 +510,37 @@ export async function removeFavorite(id: string): Promise<void> {
 
 // ---------- Задачи анализа ----------
 
+// Сам запрос, снимки и ответ остаются в IndexedDB. В соседнюю вкладку уходит
+// только сигнал перечитать очередь и дневник.
+let queueChannel: BroadcastChannel | undefined
+if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+  try {
+    queueChannel = new BroadcastChannel('nutrilens-jobs')
+    queueChannel.onmessage = notifyChanged
+  } catch { /* Приватный режим браузера может запрещать связь вкладок. */ }
+}
+
+export function notifyJobsChanged(): void {
+  notifyChanged()
+  queueChannel?.postMessage('changed')
+}
+
 export async function jobs(): Promise<Job[]> {
   return ((await (await db()).getAll('jobs')) as Job[]).sort((a, b) => a.createdAt - b.createdAt)
 }
 
 export async function putJob(job: Job): Promise<void> {
   await (await db()).put('jobs', job)
-  notifyChanged()
+  notifyJobsChanged()
 }
 
-export async function deleteJob(id: string): Promise<void> {
-  await (await db()).delete('jobs', id)
-  notifyChanged()
+export async function deleteJob(job: Job): Promise<void> {
+  const tx = (await db()).transaction('jobs', 'readwrite')
+  const current = await tx.store.get(job.id)
+  if (current?.status !== 'FAILED' || current.attempt !== job.attempt) return
+  await tx.store.delete(job.id)
+  await tx.done
+  notifyJobsChanged()
 }
 
 // ---------- Чат ----------

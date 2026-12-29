@@ -97,9 +97,9 @@ const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((res, rej)
 })
 
 function friendly(status: number, text: string): string {
+  if ((status === 400 || status === 403) && /location|region.*not supported/i.test(text)) return 'Google ограничил доступ к Gemini в этой сети. В профиле можно выбрать NanoGPT со своим ключом.'
   if (/safety|blocked/i.test(text)) return 'Запрос заблокирован фильтрами безопасности Gemini'
   if (status === 400 && /API_KEY_INVALID|API key/i.test(text)) return 'Ключ Gemini не подходит — проверь его в Профиле'
-  if (status === 400 && /location/i.test(text)) return 'Gemini недоступен в твоём регионе без VPN'
   if (status === 403) return 'Ключ Gemini не подходит или API не включён'
   if (status === 404) return 'Модель Gemini не найдена'
   if (status === 500 || status === 503) return 'Серверы Gemini перегружены — попробуй чуть позже'
@@ -110,7 +110,7 @@ async function postModel(model: string, apiKey: string, body: unknown, signal?: 
   let minuteRetries = 0, serverRetries = 0
   for (;;) {
     const resp = await fetchText(`${BASE}/${model}:generateContent`, {
-      method: 'POST',
+      method: 'POST', referrerPolicy: 'strict-origin',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey.trim() },
       body: JSON.stringify(body),
       signal
@@ -203,11 +203,11 @@ export async function chatGemini(opts: {
 }
 
 /** Быстрая проверка ключа: список моделей. */
-export async function checkKey(apiKey: string): Promise<boolean> {
+export async function checkKey(apiKey: string): Promise<true | string> {
   try {
-    const r = await fetchText(`${BASE}?pageSize=1`, { headers: { 'x-goog-api-key': apiKey.trim() } }, 20_000, 'Gemini')
-    return r.ok
-  } catch {
-    return false
+    const r = await fetchText(`${BASE}?pageSize=1`, { referrerPolicy: 'strict-origin', headers: { 'x-goog-api-key': apiKey.trim() } }, 20_000, 'Gemini')
+    return r.ok || friendly(r.status, r.text)
+  } catch (e) {
+    return (e as Error).message
   }
 }

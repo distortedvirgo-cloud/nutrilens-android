@@ -8,7 +8,8 @@
 //  - видео из галереи: файл целиком (до ~14 МБ), фото — как изображения.
 import type { Recipe, RecipeCategory, RecipeIngredient, RecipeSourceKind, Settings } from '../data/db'
 import { post, SAFETY, stripFence } from './gemini'
-import { complete } from './nano'
+import { AiNetworkError } from './net'
+import { complete, NanoRequestError } from './nano'
 import { LEADERBOARD_API } from '../data/leaderboard'
 
 /** У NanoGPT для рецептов — Gemini Flash Lite: документированно принимает видео. */
@@ -156,7 +157,7 @@ async function uploadVideo(file: { base64: string; mime: string }): Promise<stri
   return (await r.json()).url
 }
 
-const isHardError = (e: unknown) => /хранилище роликов|сервер приложения|Ключ|ключ|баланс|интернет|Дневной лимит|слишком много/.test((e as Error).message)
+const isHardError = (e: unknown) => e instanceof AiNetworkError || e instanceof NanoRequestError || /хранилище роликов|сервер приложения|Ключ|ключ|баланс|интернет|Дневной лимит|слишком много/.test((e as Error).message)
 
 /** Один вызов выбранного сервиса; withVideo=false — без видео (запасной путь). */
 async function callModel(settings: Settings, src: RecipeInput, withVideo: boolean): Promise<string> {
@@ -188,7 +189,10 @@ async function callModel(settings: Settings, src: RecipeInput, withVideo: boolea
   })
   if (!yt) return run(NANO_RECIPE_MODEL)
   // Как в Android: если первый маршрут занят — пробуем второй.
-  try { return await run('google/gemini-flash-latest') } catch { return run('google/gemini-3.5-flash') }
+  try { return await run('google/gemini-flash-latest') } catch (e) {
+    if (isHardError(e)) throw e
+    return run('google/gemini-3.5-flash')
+  }
 }
 
 export async function extractRecipe(settings: Settings, src: RecipeInput): Promise<RecipeDraft> {

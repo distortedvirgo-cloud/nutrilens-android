@@ -4,6 +4,7 @@ import type { Settings } from '../data/db'
 import { saveSettings } from '../data/db'
 import { checkKey } from '../ai/gemini'
 import { checkNanoKey } from '../ai/nano'
+import { NANO_DIRECT, NANO_WEBSITE } from '../ai/nanoRoute'
 import { IcCheck } from './icons'
 
 type Provider = Settings['provider']
@@ -51,17 +52,16 @@ export function KeyField({ s, provider, onSaved, onError, cta = 'Провери�
   s: Settings; provider: Provider; onSaved: () => void; onError: (m: string) => void; cta?: string
 }) {
   const [key, setKey] = useState(provider === 'gemini' ? s.apiKey : s.nanoApiKey)
+  const [endpoint, setEndpoint] = useState(s.nanoEndpoint)
   const [checking, setChecking] = useState(false)
   const label = provider === 'gemini' ? 'Ключ Gemini' : 'Ключ NanoGPT'
   const save = async () => {
     setChecking(true)
     const k = key.trim()
-    let problem: string | null = null
-    if (provider === 'gemini') { if (!(await checkKey(k))) problem = 'Ключ Gemini не подошёл — проверь, что скопирован целиком' }
-    else { const r = await checkNanoKey(k, s.nanoEndpoint); if (r !== true) problem = r }
+    const result = provider === 'gemini' ? await checkKey(k) : await checkNanoKey(k, endpoint)
     setChecking(false)
-    if (problem) { onError(problem); return }
-    await saveSettings(provider === 'gemini' ? { apiKey: k, provider } : { nanoApiKey: k, provider })
+    if (result !== true) { onError(result); return }
+    await saveSettings(provider === 'gemini' ? { apiKey: k, provider } : { nanoApiKey: k, nanoEndpoint: endpoint, provider })
     onSaved()
   }
   return (
@@ -71,6 +71,17 @@ export function KeyField({ s, provider, onSaved, onError, cta = 'Провери�
         <input id="ai-key" className="field" value={key} onChange={(e) => setKey(e.target.value)} autoCapitalize="off" autoCorrect="off"
           spellCheck={false} placeholder={provider === 'gemini' ? 'AIza…' : 'sk-nano-…'} type="password" />
       </div>
+      {provider === 'nanogpt' && <div>
+        <label className="field-label" htmlFor="ai-endpoint">Подключение к NanoGPT</label>
+        <select className="field" id="ai-endpoint" value={endpoint} disabled={checking} onChange={e => setEndpoint(e.target.value)}>
+          <option value="">Автоматически</option>
+          <option value={NANO_DIRECT}>api.nano-gpt.com</option>
+          <option value={NANO_WEBSITE}>nano-gpt.com</option>
+          {s.nanoEndpoint && ![NANO_DIRECT, NANO_WEBSITE].includes(s.nanoEndpoint) &&
+            <option value={s.nanoEndpoint}>Свой адрес</option>}
+        </select>
+        <div className="small">Автоматически выбираем доступный адрес NanoGPT при смене сети или VPN.</div>
+      </div>}
       <a className="chip primary pressable" href={KEY_URL[provider]} target="_blank" rel="noreferrer" style={{ alignSelf: 'flex-start', textDecoration: 'none' }}>
         {provider === 'gemini' ? 'Получить бесплатный ключ в Google AI Studio' : 'Получить ключ на nano-gpt.com'}
       </a>

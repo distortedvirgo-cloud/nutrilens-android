@@ -2,14 +2,12 @@ package com.nutrilens.app.ai
 
 import kotlinx.coroutines.delay
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
-import java.util.concurrent.TimeUnit
 
 /**
  * Общий транспорт generateContent для бесплатного Gemini (свой ключ из AI Studio).
@@ -38,11 +36,6 @@ object GeminiTransport {
 
     /** Тихоокеанская дата, на которую основная модель уже упёрлась в дневной лимит. */
     @Volatile private var primaryExhaustedOn: LocalDate? = null
-
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
-        .build()
 
     private fun url(model: String) =
         "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
@@ -129,7 +122,7 @@ object GeminiTransport {
         code == 400 && body.contains("API_KEY_INVALID") ->
             "Ключ Gemini недействителен — проверьте его в настройках (HTTP 400)"
         code == 400 && body.contains("location", true) ->
-            "Gemini недоступен в вашем регионе без VPN (HTTP 400)"
+            "Google ограничил доступ к Gemini для этой сети. В профиле можно выбрать NanoGPT со своим ключом (HTTP 400)"
         code == 403 -> "Ключ Gemini не подходит или API не включён (HTTP 403)"
         code == 404 -> "Модель Gemini не найдена (HTTP 404)"
         code == 500 || code == 503 -> "Серверы Gemini перегружены — повторите чуть позже (HTTP $code)"
@@ -143,6 +136,6 @@ object GeminiTransport {
             .addHeader("Content-Type", "application/json")
             .post(bodyJson.toRequestBody("application/json".toMediaType()))
             .build()
-        return client.newCall(request).awaitBody()
+        return aiRequest(request)
     }
 }

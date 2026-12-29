@@ -1,10 +1,18 @@
 package com.nutrilens.app.leaderboard
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Test
 import java.time.LocalDate
 
 class LeaderboardTest {
+    @Test fun `ошибка сервера не превращается в пустой рейтинг`() {
+        assertThrows(IllegalStateException::class.java) { LeaderboardSync.decodeEntries("""{"error":"offline"}""") }
+        assertThrows(IllegalStateException::class.java) { LeaderboardSync.decodeEntries("""{"entries":[{}]}""") }
+        assertEquals(emptyList<LeaderboardEntry>(), LeaderboardSync.decodeEntries("""{"entries":[]}"""))
+        val entries = LeaderboardSync.decodeEntries("""{"entries":[{}, {"id":"test","nickname":"Ира"}]}""")
+        assertEquals(listOf("Ира"), entries.map { it.nickname })
+    }
 
     @Test fun `публичный id совпадает с прокси`() {
         // То же значение считает leaderboard-worker: sha256("nutrilens:" + id).slice(0, 16).

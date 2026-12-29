@@ -342,6 +342,11 @@ fun SettingsScreen(
                         label = "Адрес NanoGPT (необязательно)",
                         onCommit = viewModel::setNanoApiEndpoint
                     )
+                    Text(
+                        "Оставьте адрес пустым для автоматического выбора между двумя официальными адресами NanoGPT. При указании своего HTTPS-адреса ключ и запросы уйдут только на него.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     SettingsTextField(
                         initial = settings.apiKey,
                         label = "Ключ Gemini (для режима Gemini)",

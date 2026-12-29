@@ -273,8 +273,12 @@ interface AnalysisJobDao {
     @Query("DELETE FROM analysis_jobs WHERE id = :id")
     suspend fun deleteById(id: String)
 
-    @Query("UPDATE analysis_jobs SET status = :status, mealId = :mealId, error = :error WHERE id = :id")
-    suspend fun setStatus(id: String, status: String, mealId: String?, error: String?)
+    /** Синхронно на потоке OkHttp перед первой отправкой. */
+    @Query("UPDATE analysis_jobs SET status = 'RUNNING' WHERE id = :id AND status = 'QUEUED'")
+    fun claimFirstPost(id: String): Int
+
+    @Query("UPDATE analysis_jobs SET status = :status, mealId = :mealId, error = :error WHERE id = :id AND status = :expected")
+    suspend fun setStatus(id: String, status: String, mealId: String?, error: String?, expected: String): Int
 }
 
 @Dao
@@ -297,8 +301,13 @@ interface RefinementJobDao {
     @Query("SELECT * FROM refinement_jobs WHERE status = 'FAILED' ORDER BY createdAt DESC")
     fun observeFailed(): Flow<List<RefinementJobEntity>>
 
-    @Query("UPDATE refinement_jobs SET status = :status, error = :error WHERE id = :id")
-    suspend fun setStatus(id: String, status: String, error: String?)
+    @Query("UPDATE refinement_jobs SET status = 'RUNNING' WHERE id = :id AND status = 'QUEUED'")
+    fun claimFirstPost(id: String): Int
+
+    // При ручном изменении блюда прерываем любое активное уточнение. Воркер проверяет точный статус.
+    @Query("""UPDATE refinement_jobs SET status = :status, error = :error WHERE id = :id
+        AND (status = :expected OR (:expected IS NULL AND status IN ('QUEUED','RUNNING')))""")
+    suspend fun setStatus(id: String, status: String, error: String?, expected: String? = null): Int
 
     /** Убираем завершённые задачи этого блюда — новая правка стартует с чистой очередью. */
     @Query("DELETE FROM refinement_jobs WHERE mealId = :mealId AND status IN ('DONE','FAILED')")
@@ -332,10 +341,13 @@ interface ToolJobDao {
     @Query("SELECT * FROM tool_jobs WHERE kind = :kind AND status = 'DONE' ORDER BY createdAt DESC LIMIT 1")
     fun observeLastDone(kind: String): Flow<ToolJobEntity?>
 
+    @Query("UPDATE tool_jobs SET status = 'RUNNING' WHERE id = :id AND status = 'QUEUED'")
+    fun claimFirstPost(id: String): Int
+
     // result в схеме NOT NULL: null-аргумент означает «не трогать колонку» (COALESCE),
     // иначе UPDATE роняет воркер SQLiteConstraintException-ом.
-    @Query("UPDATE tool_jobs SET status = :status, result = COALESCE(:result, result), error = :error WHERE id = :id")
-    suspend fun setStatus(id: String, status: String, result: String?, error: String?)
+    @Query("UPDATE tool_jobs SET status = :status, result = COALESCE(:result, result), error = :error WHERE id = :id AND status = :expected")
+    suspend fun setStatus(id: String, status: String, result: String?, error: String?, expected: String): Int
 
     /** Готовые/неудавшиеся задачи этого инструмента больше не нужны — новая задача стартует с чистым экраном. */
     @Query("DELETE FROM tool_jobs WHERE kind = :kind AND status IN ('DONE','FAILED')")

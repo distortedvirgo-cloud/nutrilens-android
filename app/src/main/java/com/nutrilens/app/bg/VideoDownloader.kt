@@ -81,7 +81,7 @@ object VideoDownloader {
 
     private val INVIDIOUS = listOf("https://inv.nadeko.net", "https://invidious.nerdvpn.de", "https://yewtu.be", "https://invidious.privacyredirect.com")
     private val PIPED = listOf("https://pipedapi.kavin.rocks", "https://pipedapi.adminforge.de", "https://api.piped.private.coffee")
-    private val http = okhttp3.OkHttpClient.Builder()
+    private val http get() = com.nutrilens.app.net.AppNetwork.client.newBuilder()
         .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS).readTimeout(40, java.util.concurrent.TimeUnit.SECONDS).build()
 
     private fun str(o: kotlinx.serialization.json.JsonObject, k: String): String? =

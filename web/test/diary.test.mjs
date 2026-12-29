@@ -1,3 +1,5 @@
+import { testConnections } from './connections.mjs'
+import { testPwa } from './pwa.mjs'
 import { testMealPortions } from './mealPortion.mjs'
 import 'fake-indexeddb/auto'
 import { testRecipes } from './recipes.mjs'
@@ -67,7 +69,7 @@ test('Android JSON retains meals, check-ins, steps, paused days and device crede
 test('fallback only on model outage, no video retry or credential cascade', async t => {
   const calls = []
   const unavailable = () => Response.json({ error: { type: 'service_unavailable', param: 'model' } }, { status: 503 })
-  const req = { endpoint: '', apiKey: 'stub', model: NANO_SENIOR, jsonMode: true, messages: [{ role: 'user', text: 'test', images: ['image'] }] }
+  const req = { endpoint: 'https://stub.invalid', apiKey: 'stub', model: NANO_SENIOR, jsonMode: true, messages: [{ role: 'user', text: 'test', images: ['image'] }] }
   t.mock.method(globalThis, 'fetch', async (_, init) => {
     const body = JSON.parse(init.body)
     calls.push(body)
@@ -90,7 +92,7 @@ test('fallback only on model outage, no video retry or credential cascade', asyn
 test('one ordered photo batch, one meal, original date, no revival after deletion', async t => {
   const d = await db()
   const at = new Date(2026, 2, 2, 23, 58).getTime()
-  await saveSettings({ nanoApiKey: 'stub', provider: 'nanogpt' })
+  await saveSettings({ nanoApiKey: 'stub', provider: 'nanogpt', nanoEndpoint: 'https://stub.invalid' })
   const job = { id: 'batch', status: 'QUEUED', createdAt: at, note: '', photoIds: ['b','a'], error: null }
   for (const id of job.photoIds) await d.put('photos', { id, full: new Blob([id]) })
   const messages = []
@@ -145,6 +147,7 @@ test('automatic browser snapshots rotate every three days and preserve meal phot
 testRecipes(modules)
 
 testMealPortions(modules)
+testPwa(modules)
 
 test('same meals as Android, with confidence and admission checks', async () => {
   const { readFile } = await import('node:fs/promises')
@@ -169,7 +172,7 @@ test('only unambiguous products receive advisory USDA context', () => {
 
 test('incomplete AI refinement keeps the previous complete meal', async t => {
   const d = await db()
-  await saveSettings({ nanoApiKey: 'stub', provider: 'nanogpt' })
+  await saveSettings({ nanoApiKey: 'stub', provider: 'nanogpt', nanoEndpoint: 'https://stub.invalid' })
   const original = { id: 'before', date, time: '13:14', name: 'Йогурт', calories: 150, protein: 18, fat: 6,
     carbs: 6, photoIds: [], items: [], aiThoughts: '', createdAt: Date.now() }
   await d.put('meals', original)
@@ -181,3 +184,5 @@ test('incomplete AI refinement keeps the previous complete meal', async t => {
   await d.delete('meals', original.id)
   await d.delete('jobs', 'correction')
 })
+
+testConnections(modules)

@@ -9,6 +9,7 @@ import kotlinx.coroutines.CancellationException
 import com.nutrilens.app.ai.ImagePrep
 import com.nutrilens.app.ai.analyzeMealCascade
 import com.nutrilens.app.ai.buildRecentMealsContext
+import com.nutrilens.app.ai.withAiAttempt
 import com.nutrilens.app.data.MealItemEntity
 import com.nutrilens.app.data.MISSING_MACROS
 import com.nutrilens.app.data.MealPortion
@@ -38,6 +39,7 @@ class MealRefinementWorker(
         if (job.status == "DONE") return Result.success()
         if (job.status == "FAILED") return Result.failure()
 
+        val attempt = AiWorkAttempt(job.status) { dao.claimFirstPost(jobId) == 1 }
         NotificationHelper.post(
             applicationContext,
             NotificationHelper.CHANNEL_ANALYSIS,
@@ -48,9 +50,9 @@ class MealRefinementWorker(
             ongoing = true
         )
         return try {
+            attempt.requireQueued()
             val original = db.withTransaction {
-                check(dao.byId(jobId)?.status in listOf("QUEUED", "RUNNING")) { "Уточнение больше не актуально" }
-                dao.setStatus(jobId, "RUNNING", null)
+                check(dao.byId(jobId)?.status == "QUEUED") { "Уточнение больше не актуально" }
                 val meal = db.mealDao().mealById(job.mealId)
                     ?: throw RuntimeException("Блюдо не найдено (уже удалено?)")
                 MealPortion(meal, db.mealDao().itemsByMeal(job.mealId))
@@ -66,9 +68,9 @@ class MealRefinementWorker(
             val recent = buildRecentMealsContext(
                 db.mealDao().recentMeals(MealAnalysisWorker.RECENT_MEALS_LIMIT).filterNot { it.id == meal.id }.asReversed()
             )
-            val result = analyzeMealCascade(
-                settings, images, job.correction, recent, currentResultContext
-            )
+            val result = withAiAttempt(attempt::beforeFirstPost) {
+                analyzeMealCascade(settings, images, job.correction, recent, currentResultContext)
+            }
 
             result.requireMeal()
             if (MISSING_MACROS in result.aiThoughts && MISSING_MACROS !in meal.aiThoughts &&
@@ -112,7 +114,7 @@ class MealRefinementWorker(
                         )
                     }
                 )
-                dao.setStatus(jobId, "DONE", null)
+                dao.setStatus(jobId, "DONE", null, "RUNNING")
             }
 
             runCatching { com.nutrilens.app.widget.WidgetUpdater.refresh(applicationContext) }
@@ -137,14 +139,9 @@ class MealRefinementWorker(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (dao.byId(jobId)?.status == "DONE") return Result.success()
-            var error = e.message ?: e.javaClass.simpleName
-            val lower = error.lowercase()
-            // Та же подсказка про фоновые ограничения, что и в анализе еды.
-            if (lower.contains("dns") || lower.contains("сети") || lower.contains("таймаут")) {
-                error += " · Фон ограничен телефоном? Дайте NutriLens «работу без ограничений» (Настройки → Фоновая работа)"
-            }
-            dao.setStatus(jobId, "FAILED", error)
+            if (attempt.shouldRetry(e, runAttemptCount)) return Result.retry()
+            val error = e.message ?: e.javaClass.simpleName
+            if (dao.setStatus(jobId, "FAILED", error, attempt.expectedStatus) == 0) return Result.success()
             NotificationHelper.post(
                 applicationContext,
                 NotificationHelper.CHANNEL_ANALYSIS,

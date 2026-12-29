@@ -28,7 +28,6 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
-import okhttp3.OkHttpClient
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -70,7 +69,7 @@ object RecipeAi {
     private val CATEGORIES = listOf("breakfast", "lunch", "dinner", "snack", "dessert", "drink")
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
-    private val http = OkHttpClient.Builder()
+    private val http get() = com.nutrilens.app.net.AppNetwork.client.newBuilder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .followRedirects(true)
@@ -173,7 +172,7 @@ object RecipeAi {
                 .header("User-Agent", BROWSER_UA)
                 .header("Referer", pageUrl)
                 .build()
-            OkHttpClient.Builder().connectTimeout(10, TimeUnit.SECONDS).readTimeout(40, TimeUnit.SECONDS).build()
+            com.nutrilens.app.net.AppNetwork.client.newBuilder().connectTimeout(10, TimeUnit.SECONDS).readTimeout(40, TimeUnit.SECONDS).build()
                 .newCall(req).execute().use { resp ->
                     val body = resp.body ?: return@use null
                     val type = body.contentType()?.toString().orEmpty()
@@ -388,7 +387,7 @@ object RecipeAi {
         val req = Request.Builder().url("$api/video")
             .post(bytes.toRequestBody(type.toMediaType()))
             .build()
-        OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).writeTimeout(120, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).build()
+        com.nutrilens.app.net.AppNetwork.client.newBuilder().connectTimeout(15, TimeUnit.SECONDS).writeTimeout(120, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).build()
             .newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (resp.code == 501) throw RuntimeException("Ролик больше 3 МБ: для NanoGPT нужно хранилище роликов в Cloudflare (KV «VIDEOS», см. инструкцию) — или переключитесь на Gemini")
@@ -414,7 +413,7 @@ object RecipeAi {
         val raw = try {
             call(settings, src, isVideoSource)
         } catch (e: Exception) {
-            if (e is CancellationException || (src.kind == "youtube" && src.video == null)) throw e
+            if (e is CancellationException || e is AiConnectionException || (src.kind == "youtube" && src.video == null)) throw e
             if (src.kind == "youtube" && e is NanoGptHttpException && e.rejectsMediaInput()) {
                 throw RuntimeException(
                     "NanoGPT не принимает это видео. Чтобы разобрать ролик, выберите Gemini в Профиле → Нейросеть.",

@@ -13,10 +13,8 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import java.util.concurrent.TimeUnit
 
 /**
  * Клиент Gemini REST API для анализа фото еды. Порт веб-версии
@@ -27,11 +25,6 @@ import java.util.concurrent.TimeUnit
  * [MealAnalysisResult].
  */
 class GeminiApi(private val apiKey: String) {
-
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
-        .build()
 
     /** Диагностика для настроек: GET списка моделей, возвращает отчёт без выброса исключений. */
     suspend fun checkConnection(): String {
@@ -94,7 +87,7 @@ class GeminiApi(private val apiKey: String) {
     }
 
     private suspend fun execute(request: Request): String {
-        val (status, body) = client.newCall(request).awaitBody()
+        val (status, body) = aiRequest(request)
         if (status !in 200..299) throw RuntimeException(GeminiTransport.friendlyError(status, body))
         return body
     }

@@ -7,7 +7,8 @@ import kotlinx.coroutines.CancellationException
 
 /** Отмена и ошибки ключа, оплаты или доступа относятся ко всем моделям аккаунта. */
 internal fun Exception.checkNanoFallback() {
-    if (this is CancellationException || this is NanoGptHttpException && statusCode in 401..403) throw this
+    if (this is CancellationException || this is AiConnectionException || this is NanoEndpointException ||
+        this is NanoGptHttpException && (statusCode in 401..403 || statusCode == 429)) throw this
 }
 
 /** Старшая модель: полный разбор сложных блюд, фолбэк и все вызовы advanced. */

@@ -49,6 +49,7 @@ import com.nutrilens.app.leaderboard.LeaderboardMath
 import com.nutrilens.app.leaderboard.LeaderboardPeriod
 import com.nutrilens.app.leaderboard.LeaderboardRow
 import com.nutrilens.app.leaderboard.LeaderboardSync
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -105,10 +106,14 @@ class LeaderboardViewModel(application: Application) : AndroidViewModel(applicat
             _loading.value = true
             _error.value = null
             try {
-                sync.pushOwn()
+                val sent = sync.pushOwn()
                 _entries.value = sync.fetchAll()
-            } catch (e: Exception) {
-                _error.value = "Не удалось загрузить лидерборд: ${e.message?.take(120)}"
+                if (!sent) _error.value = "Не удалось отправить твои данные. В таблице могут быть прежние результаты."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _error.value = if (_entries.value == null) "Не удалось загрузить лидерборд. Попробуй ещё раз."
+                    else "Не удалось обновить лидерборд. Показаны последние загруженные результаты."
             } finally {
                 _loading.value = false
             }
@@ -162,18 +167,19 @@ fun LeaderboardScreen(onBack: () -> Unit, viewModel: LeaderboardViewModel = view
                 )
                 Spacer(Modifier.height(12.dp))
                 SoftButton(
-                    text = "Обновить",
+                    text = if (error == null) "Обновить" else "Повторить",
                     onClick = viewModel::refresh,
                     enabled = !loading,
                     modifier = Modifier.fillMaxWidth()
                 )
                 Spacer(Modifier.height(12.dp))
 
+                error?.let {
+                    Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+                    Spacer(Modifier.height(12.dp))
+                }
                 when {
-                    error != null -> ErrorCard(
-                        message = error ?: "",
-                        onRetry = viewModel::refresh
-                    )
+                    entries == null && error != null -> Unit
                     entries == null -> LoadingState(Modifier.weight(1f))
                     rows.isEmpty() -> StatusCard("Пока только ты в лидерборде")
                     else -> LazyColumn(
@@ -359,31 +365,6 @@ private fun LoadingState(modifier: Modifier = Modifier) {
                 text = "Загружаем лидерборд…",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-    }
-}
-
-@Composable
-private fun ErrorCard(message: String, onRetry: () -> Unit) {
-    FreshCard(Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Text(
-                text = message,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.error,
-                textAlign = TextAlign.Center
-            )
-            Spacer(Modifier.height(12.dp))
-            SoftButton(
-                text = "Повторить",
-                onClick = onRetry,
-                modifier = Modifier.fillMaxWidth()
             )
         }
     }

@@ -115,11 +115,13 @@ class AnalysisJobRepository(private val jobDao: AnalysisJobDao) {
         jobDao.upsert(job.copy(status = "QUEUED", mealId = null, error = null))
     }
 
-    suspend fun markRunning(id: String) = jobDao.setStatus(id, "RUNNING", null, null)
+    fun claimFirstPost(id: String) = jobDao.claimFirstPost(id) == 1
 
-    suspend fun markDone(id: String, mealId: String) = jobDao.setStatus(id, "DONE", mealId, null)
+    suspend fun markDone(id: String, mealId: String, expected: String = "RUNNING") =
+        jobDao.setStatus(id, "DONE", mealId, null, expected) == 1
 
-    suspend fun markFailed(id: String, error: String) = jobDao.setStatus(id, "FAILED", null, error)
+    suspend fun markFailed(id: String, error: String, expected: String) =
+        jobDao.setStatus(id, "FAILED", null, error, expected) == 1
 }
 
 class RefinementJobRepository(private val jobDao: RefinementJobDao) {
@@ -131,7 +133,7 @@ class RefinementJobRepository(private val jobDao: RefinementJobDao) {
     suspend fun byId(id: String): RefinementJobEntity? = jobDao.byId(id)
 
     /** Возврат неудавшегося уточнения в очередь перед повтором. */
-    suspend fun requeueForRetry(id: String) = jobDao.setStatus(id, "QUEUED", null)
+    suspend fun requeueForRetry(id: String) = jobDao.setStatus(id, "QUEUED", null, "FAILED")
 
     suspend fun deleteJob(id: String) = jobDao.deleteById(id)
 }
@@ -156,17 +158,19 @@ class ToolJobRepository(private val jobDao: ToolJobDao) {
 
     suspend fun byId(id: String): ToolJobEntity? = jobDao.byId(id)
 
-    suspend fun markRunning(id: String) = jobDao.setStatus(id, "RUNNING", null, null)
+    fun claimFirstPost(id: String) = jobDao.claimFirstPost(id) == 1
 
-    suspend fun markDone(id: String, result: String) = jobDao.setStatus(id, "DONE", result, null)
+    suspend fun markDone(id: String, result: String) =
+        jobDao.setStatus(id, "DONE", result, null, "RUNNING") == 1
 
-    suspend fun markFailed(id: String, error: String) = jobDao.setStatus(id, "FAILED", null, error)
+    suspend fun markFailed(id: String, error: String, expected: String) =
+        jobDao.setStatus(id, "FAILED", null, error, expected) == 1
 
     /** Готовые/сбитые задачи инструмента чистятся перед новой задачей того же вида. */
     suspend fun deleteFinishedByKind(kind: String) = jobDao.deleteFinishedByKind(kind)
 
     /** Возврат неудавшейся задачи инструмента в очередь перед повтором. */
-    suspend fun requeueForRetry(id: String) = jobDao.setStatus(id, "QUEUED", null, null)
+    suspend fun requeueForRetry(id: String) = jobDao.setStatus(id, "QUEUED", null, null, "FAILED")
 
     suspend fun deleteJob(id: String) = jobDao.deleteById(id)
 }

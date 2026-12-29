@@ -17,11 +17,8 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import java.io.IOException
-import java.util.concurrent.TimeUnit
 
 /**
  * Клиент NanoGPT (OpenAI-совместимый эндпоинт chat/completions). Порт веб-версии
@@ -39,14 +36,6 @@ object NanoGptApi {
         val videoUrls: List<String> = emptyList()
     )
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        // Reasoning-модели и тяжёлые промпты с фото могут думать дольше минуты —
-        // читаем ответ до 5 минут, иначе клиент обрывает соединение, пока запрос
-        // уже дошёл до провайдера и «висит» там.
-        .readTimeout(300, TimeUnit.SECONDS)
-        .build()
-
     private val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
 
     /** Базовый вызов chat/completions; возвращает текст ассистента. */
@@ -62,7 +51,7 @@ object NanoGptApi {
         serviceTier: String? = defaultNanoServiceTier(model),
         onModel: ((String) -> Unit)? = null
     ): String {
-        val base = endpoint.ifBlank { "https://nano-gpt.com" }.trimEnd('/')
+        val addresses = nanoEndpoints(endpoint, "chat/completions")
         val body = buildJsonObject {
             put("model", model)
             // Сервисный тир NanoGPT: flex — дешевле за счёт более неторопливой
@@ -131,15 +120,15 @@ object NanoGptApi {
             ) { payload ->
                 routedModel = payload.getValue("model").jsonPrimitive.content
                 val request = Request.Builder()
-                    .url("$base/api/v1/chat/completions")
+                    .url(addresses.primary)
                     .addHeader("Authorization", "Bearer $apiKey")
                     .addHeader("Content-Type", "application/json")
                     .post(payload.toString().toRequestBody("application/json".toMediaType()))
                     .build()
-                execute(request)
+                execute(request, addresses.alternate)
             }
         } catch (e: Exception) {
-            Log.e("NutriChat", "complete $routedModel failed after ${System.currentTimeMillis() - t0}ms", e)
+            Log.e("NutriChat", "complete $routedModel failed: ${e.javaClass.simpleName}")
             throw e
         }
         Log.d("NutriChat", "complete $routedModel ok ${System.currentTimeMillis() - t0}ms")
@@ -248,28 +237,10 @@ object NanoGptApi {
         return finalizeMeal(second)
     }
 
-    private suspend fun execute(request: Request): String {
-        val (status, body) = try {
-            client.newCall(request).awaitBody()
-        } catch (e: IOException) {
-            throw readableNetworkError(e)
-        }
+    private suspend fun execute(request: Request, alternate: okhttp3.HttpUrl?): String {
+        val (status, body) = aiRequest(request, alternate, readSeconds = 300)
         if (status !in 200..299) throw NanoGptHttpException(status, body)
         return body
-    }
-
-    /** Читаемые сообщения для сетевых сбоев — они попадают в карточку сбоя и уведомление. */
-    private fun readableNetworkError(e: IOException): RuntimeException = when (e) {
-        is java.net.SocketTimeoutException -> RuntimeException(
-            "Ответ не пришёл вовремя (таймаут сети) — проверьте интернет или VPN и повторите"
-        )
-        else -> when {
-            e.message?.contains("ECONNREFUSED", ignoreCase = true) == true ->
-                RuntimeException("Соединение отклонено — проверьте интернет")
-            e.message?.contains("Unable to resolve", ignoreCase = true) == true ->
-                RuntimeException("Нет доступа к сети (DNS не решается) — проверьте интернет или VPN")
-            else -> RuntimeException("Сбой сети: ${e.message ?: e.javaClass.simpleName}")
-        }
     }
 
     /**
@@ -279,19 +250,19 @@ object NanoGptApi {
      */
     suspend fun diagnose(apiKey: String, endpoint: String, simpleModel: String): String {
         if (apiKey.isBlank()) return "Ключ NanoGPT не задан"
-        val base = endpoint.ifBlank { "https://nano-gpt.com" }.trimEnd('/')
         val report = StringBuilder()
 
         // 1) Доступность API: GET /api/v1/models.
         val t0 = System.currentTimeMillis()
         report.append("1) Список моделей: ")
         try {
+            val addresses = nanoEndpoints(endpoint, "models")
             val modelsReq = Request.Builder()
-                .url("$base/api/v1/models")
+                .url(addresses.primary)
                 .addHeader("Authorization", "Bearer $apiKey")
                 .get()
                 .build()
-            val modelsBody = execute(modelsReq)
+            val modelsBody = execute(modelsReq, addresses.alternate)
             val count = runCatching {
                 json.parseToJsonElement(modelsBody).jsonObject["data"]?.jsonArray?.size
             }.getOrNull()

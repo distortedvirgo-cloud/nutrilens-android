@@ -16,6 +16,7 @@ class NutriLensApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        com.nutrilens.app.net.AppNetwork.observe(this)
         NotificationHelper.ensureChannels(this)
         BackupWorker.schedule(this)
         appScope.launch(Dispatchers.IO) {

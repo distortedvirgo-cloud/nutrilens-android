@@ -142,7 +142,7 @@ const Tile = ({ icon, label, tint, onClick, disabled }: { icon: React.ReactNode;
   </button>
 )
 
-/** Фото + описание → задача в очередь ИИ. Можно закрыть приложение: анализ продолжится при следующем открытии. */
+/** Фото + описание → локальная очередь ИИ. */
 export function ComposeSheet({ initialPhotos, focusText, refineMeal, onClose, onSent, onSetupAi }: {
   initialPhotos: string[]; focusText?: boolean; refineMeal?: Meal; onClose: () => void; onSent: () => void; onSetupAi?: () => void
 }) {
@@ -212,8 +212,9 @@ function ComposeBody({ initialPhotos, focusText, refineMeal, onSent, onSetupAi }
       close()
       onSent()
     }
-    toast(refineMeal ? 'Уточнение отправлено — пересчитываю' : 'Анализ запущен — результат появится в дневнике')
-    runQueue()
+    toast(navigator.onLine === false ? 'Сохранено на устройстве. Отправлю, когда появится сеть.'
+      : refineMeal ? 'Уточнение добавлено в очередь' : 'Анализ добавлен в очередь')
+    runQueue().catch(() => toast('Не удалось открыть очередь анализа. Открой приложение заново.'))
   }
 
   return (
@@ -264,7 +265,7 @@ function ComposeBody({ initialPhotos, focusText, refineMeal, onSent, onSetupAi }
       <button className="btn btn-brand full" disabled={!canSend} onClick={send}>
         <IcSpark size={20} />{refineMeal ? 'Пересчитать' : 'Проанализировать'}
       </button>
-      {!refineMeal && <div className="small" style={{ textAlign: 'center' }}>Можно закрыть приложение — анализ продолжится при следующем открытии</div>}
+      {!refineMeal && <div className="small" style={{ textAlign: 'center' }}>Без сети снимки и описание сохранятся на устройстве. Во время анализа оставь приложение открытым.</div>}
     </div>
   )
 }

@@ -1,7 +1,7 @@
 // Действия приложения: фото, очередь ИИ-анализа, чат, бэкапы.
 import {
   DEFAULT_SETTINGS, type Job, type Meal, addChat, chatHistory, db, getMeal, getPhoto, getSettings,
-  activityOn, jobs, lastCheckin, workoutOn, latestMeasurement, latestWeight, mealsBetween, mealsOn, notifyChanged, putBodyPhoto, putJob, putPhoto, recentMeals, uid,
+  activityOn, jobs, lastCheckin, workoutOn, latestMeasurement, latestWeight, mealsBetween, mealsOn, notifyChanged, notifyJobsChanged, putBodyPhoto, putJob, putPhoto, recentMeals, uid,
   type BodyMeasurement, type Recipe } from './db'
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
 import { MISSING_MACROS, refinementContext } from './mealPortion'
@@ -109,47 +109,93 @@ export async function saveMealEdit(original: Meal, revised: Meal): Promise<void>
     }
   }
   await tx.done
-  notifyChanged()
+  notifyJobsChanged()
 }
 
-// Не возобновляем отменённый вручную пересчёт и не воскрешаем удалённые задания.
-async function updateActiveJob(job: Job, status: 'RUNNING' | 'FAILED', error: string | null): Promise<boolean> {
+function matchesAttempt(current: Job | undefined, expected: Job): boolean {
+  return current?.status === expected.status && current.note === expected.note && current.attempt === expected.attempt
+}
+
+// Чтение и смена статуса в одной транзакции: одновременно проснувшиеся
+// вкладки не могут дважды взять одну задачу, даже если нет Web Locks.
+async function changeJob(job: Job, patch: Partial<Job>): Promise<boolean> {
   const tx = (await db()).transaction('jobs', 'readwrite')
-  const current = await tx.store.get(job.id)
-  if (!current || current.status === 'FAILED' || current.note !== job.note) return false
-  await tx.store.put({ ...current, status, error })
+  if (!matchesAttempt(await tx.store.get(job.id), job)) return false
+  await tx.store.put({ ...job, ...patch })
   await tx.done
-  notifyChanged()
+  notifyJobsChanged()
   return true
 }
 
-let running = false
+const interrupted = 'Ответ не получен. Провайдер мог принять запрос. Повтори вручную, если нужно.'
+const staleAfter = 30 * 60_000
+let recoveryTimer: ReturnType<typeof setTimeout> | undefined
+let running: Promise<void> | undefined
+let runAgain = false
 
-/**
- * Обрабатывает задачи по одной. Задачи лежат в IndexedDB, поэтому если
- * приложение закрыли посреди анализа, при следующем открытии он продолжится.
- */
-export async function runQueue(onDone?: (meal: Meal) => void): Promise<void> {
-  if (running) return
-  running = true
-  try {
-    for (;;) {
-      const next = (await jobs()).find((j) => j.status === 'QUEUED' || j.status === 'RUNNING')
-      if (!next) break
-      if (!await updateActiveJob(next, 'RUNNING', null)) continue
-      try {
-        const meal = await processJob(next)
-        onDone?.(meal)
-      } catch (e) {
-        await updateActiveJob(next, 'FAILED', (e as Error).message)
-      }
+/** Автоматически отправляем только ещё не отправленные задачи. При закрытии
+ * вкладки браузер освобождает Web Lock. Оставшийся RUNNING требует решения
+ * пользователя: провайдер уже мог обработать и тарифицировать запрос. */
+export function runQueue(onDone?: (meal: Meal) => void): Promise<void> {
+  if (running) {
+    runAgain = true
+    return running
+  }
+  running = (async () => {
+    try {
+      do {
+        runAgain = false
+        if (navigator.locks) {
+          await navigator.locks.request('nutrilens-jobs', () => drainQueue(true, onDone))
+        } else {
+          await drainQueue(false, onDone)
+        }
+      } while (runAgain)
+    } finally {
+      running = undefined
     }
-  } finally {
-    running = false
+  })()
+  return running
+}
+
+async function drainQueue(withLock: boolean, onDone?: (meal: Meal) => void): Promise<void> {
+  clearTimeout(recoveryTimer)
+  let wait = Infinity
+  for (const job of await jobs()) {
+    if (job.status !== 'RUNNING') continue
+    // Старые версии и браузеры без Web Locks не позволяют проверить, жива
+    // ли соседняя вкладка. Даём время на все тайм-ауты провайдера.
+    const remaining = (job.startedAt ?? job.createdAt) + staleAfter - Date.now()
+    if ((withLock && job.withLock) || remaining <= 0) {
+      await changeJob(job, { status: 'FAILED', error: interrupted })
+    } else {
+      wait = Math.min(wait, remaining)
+    }
+  }
+  if (Number.isFinite(wait) && typeof window !== 'undefined') {
+    recoveryTimer = setTimeout(() => { runQueue(onDone).catch(() => {}) }, wait)
+  }
+  while (navigator.onLine !== false) {
+    const next = (await jobs()).find(job => job.status === 'QUEUED')
+    if (!next) return
+    const claimed: Job = { ...next, status: 'RUNNING', startedAt: Date.now(), attempt: uid(), withLock, error: null }
+    if (!await changeJob(next, claimed)) continue
+    try {
+      const meal = await processJob(claimed)
+      if (meal) onDone?.(meal)
+    } catch (e) {
+      if (e instanceof Error && 'beforeSend' in e && e.beforeSend === true) {
+        // Проверка доступности не прошла, ни одного платного запроса ещё
+        // не было. Не крутим цикл до события сети или нажатия «Повторить».
+        await changeJob(claimed, { status: 'QUEUED', error: e.message })
+        return
+      }
+      await changeJob(claimed, { status: 'FAILED', error: (e as Error).message })
+    }
   }
 }
 
-async function processJob(job: Job): Promise<Meal> {
+async function processJob(job: Job): Promise<Meal | undefined> {
   const settings = await getSettings()
   const existing = job.refineMealId ? await getMeal(job.refineMealId) : undefined
   if (job.refineMealId && !existing) throw new Error('Это блюдо уже удалено')
@@ -161,6 +207,13 @@ async function processJob(job: Job): Promise<Meal> {
   }
   const recent = recentContext((await recentMeals(10)).filter(m => m.id !== existing?.id))
   const currentResultContext = existing ? refinementContext(existing) : ''
+  // Пока читали фотографии, телефон мог уйти в офлайн, а пользователь —
+  // изменить запись. До вызова провайдера задание можно безопасно отложить.
+  if (!matchesAttempt(await (await db()).get('jobs', job.id), job)) return
+  if (navigator.onLine === false) {
+    await changeJob(job, { status: 'QUEUED' })
+    return
+  }
   const r = await analyzeMeal(settings, {
     images,
     userContext: settings.userContext || 'не указано',
@@ -198,11 +251,11 @@ async function processJob(job: Job): Promise<Meal> {
   const meals = tx.objectStore('meals')
   if (existing && !sameMeal(existing, await meals.get(existing.id))) throw new Error(staleMeal)
   const active = await tx.objectStore('jobs').get(job.id)
-  if (active?.status !== 'RUNNING' || active.note !== job.note) throw new Error(staleMeal)
+  if (!matchesAttempt(active, job)) throw new Error(staleMeal)
   await meals.put(meal)
   await tx.objectStore('jobs').delete(job.id)
   await tx.done
-  notifyChanged()
+  notifyJobsChanged()
   return meal
 }
 
@@ -211,7 +264,7 @@ export async function enqueueAnalysis(note: string, photoIds: string[], refineMe
 }
 
 export async function retryJob(job: Job, newNote?: string): Promise<void> {
-  await putJob({ ...job, status: 'QUEUED', error: null, note: newNote ?? job.note })
+  if (job.status === 'FAILED') await changeJob(job, { status: 'QUEUED', error: null, note: newNote ?? job.note })
 }
 
 // ---------- Чат с диетологом ----------

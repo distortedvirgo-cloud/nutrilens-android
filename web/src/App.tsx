@@ -1,8 +1,9 @@
 // Корень NutriLens Web: вкладки «Сегодня · Прогресс · [+] · Помощник · Профиль»,
 // листы добавления и деталей, чат, онбординг для iPhone.
-import { lazy, Suspense, useEffect, useState } from 'react'
+import { Component, lazy, Suspense, useEffect, useState } from 'react'
 import { type Meal, type Settings, getSettings, onDataChanged } from './data/db'
 import { backupIfDue, runQueue } from './data/actions'
+import { onReconnect } from './data/connectivity'
 import { fatGoalOn } from './data/body'
 import { ensureFatPlan } from './data/plan'
 import { inDeficit } from './data/program'
@@ -33,12 +34,27 @@ type Overlay =
   | { kind: 'update'; info: UpdateInfo }
   | null
 
-export default function App() {
-  return (
-    <ToastHost>
-      <Shell />
-    </ToastHost>
-  )
+const loading = <div className="screen col gap-12" role="status">
+  <div className="title">Загружаем NutriLens…</div>
+</div>
+
+function RetryScreen({ message }: { message: string }) {
+  return <div className="screen col gap-16" role="alert">
+    <div className="h1">NutriLens</div>
+    <div className="small">{message}</div>
+    <button className="btn btn-brand full" onClick={() => location.reload()}>Открыть заново</button>
+  </div>
+}
+
+// Если браузер удалил кэш и для редкого экрана нужен новый модуль,
+// показываем явный выход из ошибки. Автоперезагрузка могла бы прервать анализ.
+export default class App extends Component {
+  state = { failed: false }
+  static getDerivedStateFromError() { return { failed: true } }
+  render() {
+    if (this.state.failed) return <RetryScreen message="Не удалось открыть экран. Проверь подключение к интернету и попробуй ещё раз." />
+    return <ToastHost><Shell /></ToastHost>
+  }
 }
 
 function Shell() {
@@ -67,21 +83,17 @@ function Shell() {
   // Очередь ИИ: при запуске, возврате в приложение и появлении сети.
   useEffect(() => {
     const run = () => runQueue((meal) => toast(`Готово: ${meal.name} — ${Math.round(meal.calories)} ккал`))
+      .catch(() => toast('Не удалось открыть очередь анализа. Открой приложение заново.'))
     run()
-    const onVis = () => document.visibilityState === 'visible' && run()
-    document.addEventListener('visibilitychange', onVis)
-    window.addEventListener('online', run)
-    return () => {
-      document.removeEventListener('visibilitychange', onVis)
-      window.removeEventListener('online', run)
-    }
+    return onReconnect(run)
   }, [toast])
 
   // Настройки: первый запуск → онбординг; плашка «подключи нейросеть», пока нет ключа.
   const [settings, setSettings] = useState<Settings | null>(null)
+  const [storageError, setStorageError] = useState(false)
   const [profileAi, setProfileAi] = useState(0)
   useEffect(() => {
-    const load = () => getSettings().then(setSettings)
+    const load = () => getSettings().then(setSettings).catch(() => setStorageError(true))
     // План «Сжигание жира» пересчитывается сам, когда пора: при запуске, при
     // возврате в приложение (новый день) и после изменений (включили режим,
     // сменили цель, первый замер). Не пора — ничего не пишет.
@@ -105,25 +117,27 @@ function Shell() {
   useEffect(() => {
     let last = 0
     const check = () => {
-      if (Date.now() - last < 30 * 60 * 1000) return
+      if (navigator.onLine === false || Date.now() - last < 30 * 60 * 1000) return
       last = Date.now()
       checkUpdate().then((info) => {
         if (info) setOverlay((o) => o ?? { kind: 'update', info })
       })
     }
     const t = setTimeout(check, 1500)
-    const onVis = () => document.visibilityState === 'visible' && check()
-    document.addEventListener('visibilitychange', onVis)
-    return () => { clearTimeout(t); document.removeEventListener('visibilitychange', onVis) }
+    const off = onReconnect(check)
+    return () => { clearTimeout(t); off() }
   }, [])
 
   const close = () => setOverlay(null)
 
-  if (settings && !settings.onboarded) {
+  if (!settings) return storageError
+    ? <RetryScreen message="Нет доступа к дневнику. Проверь, разрешено ли браузеру хранить данные сайта." />
+    : loading
+  if (!settings.onboarded) {
     return (
       <div className="app">
         <div className="aurora" />
-        <Suspense fallback={null}><Onboarding settings={settings} onDone={(openAi) => { if (openAi) openAiSetup() }} /></Suspense>
+        <Suspense fallback={loading}><Onboarding settings={settings} onDone={(openAi) => { if (openAi) openAiSetup() }} /></Suspense>
       </div>
     )
   }
@@ -131,7 +145,7 @@ function Shell() {
   return (
     <div className="app">
       <div className="aurora" />
-      <Suspense fallback={<div className="screen" />}>
+      <Suspense fallback={loading}>
       {recipeId ? (
         <RecipeDetail id={recipeId} onBack={() => setRecipeId(null)} />
       ) : board ? (
@@ -149,7 +163,7 @@ function Shell() {
               onOpenProgress={() => setTab('progress')}
               onOpenLeaderboard={() => setBoard(true)}
               onOpenProfile={() => setTab('profile')}
-              needsKey={!!settings && !hasSelectedKey(settings)}
+              needsKey={!hasSelectedKey(settings)}
               onSetupAi={openAiSetup}
             />
           )}
@@ -202,6 +216,13 @@ function TabBar({ tab, onTab, onAdd }: { tab: Tab; onTab: (t: Tab) => void; onAd
 function UpdatePrompt({ info, onSkip }: { info: UpdateInfo; onSkip: () => void }) {
   const close = useSheetClose()
   const [busy, setBusy] = useState(false)
+  const [error, setError] = useState(false)
+  const update = async () => {
+    setBusy(true)
+    setError(false)
+    try { await applyUpdate(info.version) }
+    catch { setError(true); setBusy(false) }
+  }
   return (
     <div className="col gap-16">
       <img src="./icons/icon-192.png" alt="" style={{ width: 64, height: 64, borderRadius: 16, boxShadow: 'var(--glow)' }} />
@@ -219,7 +240,8 @@ function UpdatePrompt({ info, onSkip }: { info: UpdateInfo; onSkip: () => void }
           ))}
         </div>
       )}
-      <button className="btn btn-brand full" disabled={busy} onClick={() => { setBusy(true); applyUpdate() }}>
+      {error && <div className="small" role="alert">Не удалось загрузить обновление целиком. Текущая версия сохранена. Попробуй ещё раз чуть позже.</div>}
+      <button className="btn btn-brand full" disabled={busy} onClick={update}>
         {busy ? <span className="spinner" /> : null}{busy ? 'Обновляем…' : 'Обновить'}
       </button>
       <button className="btn btn-soft full" onClick={close}>Напомнить позже</button>

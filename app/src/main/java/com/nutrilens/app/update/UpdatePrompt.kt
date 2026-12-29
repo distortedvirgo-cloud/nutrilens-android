@@ -4,6 +4,7 @@ import android.content.Context
 import com.nutrilens.app.BuildConfig
 import com.nutrilens.app.data.NutriLensDatabase
 import com.nutrilens.app.data.SettingsRepository
+import kotlinx.coroutines.CancellationException
 
 /** Что показать в окне обновления: версия, заголовок и пункты из заметок релиза. */
 data class UpdateOffer(val release: ReleaseInfo, val title: String, val items: List<String>)
@@ -21,17 +22,24 @@ object UpdatePrompt {
     private const val SNOOZE_MS = 24L * 60 * 60 * 1000
 
     /** Есть ли что предложить прямо сейчас. Ошибки сети — тихо null. */
-    suspend fun check(context: Context): UpdateOffer? = runCatching {
+    suspend fun check(context: Context): UpdateOffer? {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         if (System.currentTimeMillis() < prefs.getLong(KEY_SNOOZE_UNTIL, 0L)) return null
-        val repo = SettingsRepository(NutriLensDatabase.getInstance(context).settingsDao()).get().updateRepo
-        val release = UpdateChecker.checkLatest(repo) ?: return null
+        val release = try {
+            val repo = SettingsRepository(NutriLensDatabase.getInstance(context).settingsDao()).get().updateRepo.trim()
+            if (repo.isEmpty()) return null
+            UpdateChecker.checkLatest(repo) ?: return null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return null
+        }
         if (release.apkUrl.isEmpty()) return null
         if (!UpdateChecker.isNewerVersion(release.version, BuildConfig.VERSION_NAME)) return null
         if (prefs.getString(KEY_SKIPPED, null) == release.version) return null
         val (title, items) = parseNotes(release.notes)
-        UpdateOffer(release, title, items)
-    }.getOrNull()
+        return UpdateOffer(release, title, items)
+    }
 
     fun remindLater(context: Context) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()

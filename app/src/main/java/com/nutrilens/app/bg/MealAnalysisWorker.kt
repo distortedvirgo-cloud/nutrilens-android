@@ -7,16 +7,15 @@ import android.content.Intent
 import androidx.core.app.NotificationCompat
 import androidx.room.withTransaction
 import androidx.work.CoroutineWorker
-import com.nutrilens.app.ai.NanoGptHttpException
+import com.nutrilens.app.ai.AiConnectionException
 import com.nutrilens.app.ai.requireMeal
 import com.nutrilens.app.data.AnalysisJobEntity
 import kotlinx.coroutines.CancellationException
 import androidx.work.WorkerParameters
 import com.nutrilens.app.ai.ImagePrep
-import com.nutrilens.app.ai.NO_FOOD_ERROR
-import com.nutrilens.app.ai.NO_ENERGY_ERROR
 import com.nutrilens.app.ai.analyzeMealCascade
 import com.nutrilens.app.ai.buildRecentMealsContext
+import com.nutrilens.app.ai.withAiAttempt
 import com.nutrilens.app.data.AnalysisJobRepository
 import com.nutrilens.app.data.MealEntity
 import com.nutrilens.app.data.MealImageEntity
@@ -36,6 +35,32 @@ import java.util.UUID
 import kotlin.math.roundToInt
 
 /**
+ * WorkManager может остановить воркер при потере сети и запустить заново без Result.retry().
+ * Пока идёт подключение, запись остаётся в очереди. RUNNING переживает остановку процесса
+ * и означает, что первый запрос уже мог уйти, в том числе запрос оценки сложности.
+ */
+internal class AiWorkAttempt(initialStatus: String, private val claim: () -> Boolean) {
+    @Volatile var expectedStatus = initialStatus
+        private set
+
+    fun requireQueued() {
+        check(expectedStatus == "QUEUED") {
+            "Связь прервалась. Запрос мог дойти до сервиса. При необходимости повторите вручную."
+        }
+    }
+
+    fun beforeFirstPost(): Boolean {
+        if (expectedStatus != "QUEUED" || !claim()) return false
+        expectedStatus = "RUNNING"
+        return true
+    }
+
+    /** WorkManager нумерует попытки с нуля. */
+    fun shouldRetry(error: Exception, runAttemptCount: Int): Boolean =
+        expectedStatus == "QUEUED" && error is AiConnectionException && error.retryable && runAttemptCount in 0..1
+}
+
+/**
  * Фоновая обработка анализа еды: читает подготовленные фото, зовёт Gemini,
  * сохраняет приём пищи и шлёт уведомление о результате.
  */
@@ -52,20 +77,7 @@ class MealAnalysisWorker(context: Context, params: WorkerParameters) : Coroutine
         if (job.status == "DONE") return Result.success()
         if (job.status == "FAILED") return Result.failure()
 
-        val settings = settingsRepo.get()
-        if (settings.apiKey.isBlank() && settings.nanoApiKey.isBlank()) {
-            val msg = com.nutrilens.app.ai.NO_KEY_ERROR
-            jobRepo.markFailed(jobId, msg)
-            postFailureNotification(jobId, msg)
-            return Result.failure()
-        }
-
-        val claimed = db.withTransaction {
-            if (jobRepo.byId(jobId)?.status !in listOf("QUEUED", "RUNNING")) return@withTransaction false
-            jobRepo.markRunning(jobId)
-            true
-        }
-        if (!claimed) return Result.success()
+        val attempt = AiWorkAttempt(job.status) { jobRepo.claimFirstPost(jobId) }
         // Прогресс-уведомление с тем же id, что и результат: анализ виден в
         // шторке, приложение можно свернуть/закрыть — воркер доведёт до конца
         // и заменит это уведомление итоговым.
@@ -80,35 +92,31 @@ class MealAnalysisWorker(context: Context, params: WorkerParameters) : Coroutine
             ongoing = true
         )
 
-        val photos = try {
-            parsePhotos(job.photoPaths)
-        } catch (e: Exception) {
-            val error = "Некорректные данные фотографий: ${e.message ?: ""}"
-            jobRepo.markFailed(jobId, error)
-            postFailureNotification(jobId, error)
-            return Result.failure()
-        }
-        if (photos.isEmpty() && job.note.isBlank()) {
-            val msg = "Нет фото и описания блюда"
-            jobRepo.markFailed(jobId, msg)
-            postFailureNotification(jobId, msg)
-            return Result.failure()
-        }
-
         return try {
+            val photos = try {
+                parsePhotos(job.photoPaths)
+            } catch (e: org.json.JSONException) {
+                throw IllegalArgumentException("Некорректные данные фотографий: ${e.message.orEmpty()}", e)
+            }
             // До единой транзакции процесс мог завершиться между insertMeal и markDone.
             if (job.localDateTime == null && photos.isNotEmpty()) {
                 val previous = db.mealDao().mealIdByImagePath(photos.first().first)
                 if (previous != null) {
-                    jobRepo.markDone(jobId, previous)
+                    if (!jobRepo.markDone(jobId, previous, job.status)) return Result.success()
                     db.mealDao().mealById(previous)?.let { postSuccessNotification(jobId, it) }
                     return Result.success()
                 }
             }
+            attempt.requireQueued()
+            val settings = settingsRepo.get()
+            check(settings.apiKey.isNotBlank() || settings.nanoApiKey.isNotBlank()) { com.nutrilens.app.ai.NO_KEY_ERROR }
+            check(photos.isNotEmpty() || job.note.isNotBlank()) { "Нет фото и описания блюда" }
             val fullBytes = photos.map { ImagePrep.readBytes(File(it.first)) }
             // Память между днями: последние приёмы пищи независимо от даты, в хронологическом порядке.
             val recent = buildRecentMealsContext(db.mealDao().recentMeals(RECENT_MEALS_LIMIT).asReversed())
-            val result = analyzeMealCascade(settings, fullBytes, job.note, recent)
+            val result = withAiAttempt(attempt::beforeFirstPost) {
+                analyzeMealCascade(settings, fullBytes, job.note, recent)
+            }
             result.requireMeal()
             val meal = db.withTransaction {
                 if (jobRepo.byId(jobId)?.status != "RUNNING") return@withTransaction null
@@ -124,26 +132,11 @@ class MealAnalysisWorker(context: Context, params: WorkerParameters) : Coroutine
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            var error = e.message ?: e.javaClass.simpleName
-            val lower = error.lowercase()
-            // Типичные сетевые сбои в фоне = телефон режет сеть фоновому процессу
-            // (оптимизация батареи/экономия трафика). Подсказываем это прямо в ошибке.
-            if (lower.contains("dns") || lower.contains("сети") || lower.contains("таймаут")) {
-                error += " · Фон ограничен телефоном? Дайте NutriLens «работу без ограничений» (Настройки → Фоновая работа)"
-            }
-            val nonRetryable = (e is NanoGptHttpException && e.permanent) || error.startsWith(NO_FOOD_ERROR) ||
-                error == NO_ENERGY_ERROR ||
-                error.startsWith(com.nutrilens.app.ai.GeminiTransport.DAILY_LIMIT_ERROR) ||
-                lower.contains("http 400") ||
-                lower.contains("http 403") ||
-                lower.contains("ключ")
-            if (!nonRetryable && runAttemptCount < 2) {
-                Result.retry()
-            } else {
-                jobRepo.markFailed(jobId, error)
-                postFailureNotification(jobId, error)
-                Result.failure()
-            }
+            if (attempt.shouldRetry(e, runAttemptCount)) return Result.retry()
+            val error = e.message ?: e.javaClass.simpleName
+            if (!jobRepo.markFailed(jobId, error, attempt.expectedStatus)) return Result.success()
+            postFailureNotification(jobId, error)
+            Result.failure()
         }
     }
 

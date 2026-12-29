@@ -4,7 +4,7 @@
 import { useRef, useState } from 'react'
 import { Avatar } from '../ui/Avatar'
 import {
-  type Meal, addWater, allMealDates, getSettings, jobs, latestMeasurement, latestWeight, mealsBetween, mealsOn,
+  type Job, type Meal, addWater, allMealDates, getSettings, jobs, latestMeasurement, latestWeight, mealsBetween, mealsOn,
   waterOn, workoutOn, workoutsBetween, toggleWorkout, deleteJob, favorites, activityOn, setSleptWell, setSteps
 } from '../data/db'
 import {
@@ -183,16 +183,16 @@ export function TodayScreen({ onOpenMeal, onAddPhoto, onOpenCoach, onWeigh, onOp
           ))}
         {!fatMode && stepsOn && <StepsRow steps={steps} goal={stepGoal} onOpen={() => setStepsOpen(true)} />}
 
-        {active.length > 0 && <Processing count={active.length} note={active[0].note} />}
+        {active.length > 0 && <Processing count={active.length} job={active[0]} />}
         {failed.map((j) => (
           <div key={j.id} className="card r22 pad-14 row gap-12" style={{ background: 'color-mix(in srgb, var(--error-cont) 60%, var(--surface))' }}>
             <Badge tint="var(--error)" size={38}><IcAlert size={20} /></Badge>
             <div className="grow">
               <div className="title ellipsis">{j.note || 'Анализ фото'}</div>
-              <div className="small" style={{ display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{j.error}</div>
+              <div className="small" style={{ overflowWrap: 'anywhere' }}>{j.error}</div>
             </div>
-            <button className="icon-btn" aria-label="Повторить" onClick={() => retryJob(j).then(() => runQueue())}><IcRefresh size={18} /></button>
-            <button className="icon-btn" aria-label="Скрыть" onClick={() => deleteJob(j.id)}><IcClose size={18} /></button>
+            <button className="icon-btn" aria-label="Повторить" onClick={() => retryJob(j).then(() => runQueue()).catch(() => toast('Не удалось открыть очередь анализа'))}><IcRefresh size={18} /></button>
+            <button className="icon-btn" aria-label="Скрыть" onClick={() => deleteJob(j).catch(() => toast('Не удалось скрыть задание'))}><IcClose size={18} /></button>
           </div>
         ))}
 
@@ -704,17 +704,28 @@ function ProteinFocus({ v, g }: { v: number; g: number }) {
   )
 }
 
-function Processing({ count, note }: { count: number; note: string }) {
+function Processing({ count, job }: { count: number; job: Job }) {
+  const toast = useToast()
+  const queued = job.status === 'QUEUED'
+  const retry = () => {
+    if (navigator.onLine === false) toast('Пока нет подключения к интернету')
+    else runQueue().catch(() => toast('Не удалось открыть очередь анализа'))
+  }
   return (
     <div className="card r22 pad-14 row gap-12">
-      <span className="badge scan" style={{ width: 52, height: 52, borderRadius: 16, background: 'var(--primary-cont)', color: 'var(--on-primary-cont)' }}>
+      <span className={queued ? 'badge' : 'badge scan'} style={{ width: 52, height: 52, borderRadius: 16, background: 'var(--primary-cont)', color: 'var(--on-primary-cont)' }}>
         <IcSpark size={22} />
       </span>
       <div className="grow">
-        <div className="title ellipsis">{note || 'Анализ фото'}</div>
-        <div className="small">ИИ считает калории и БЖУ{count > 1 ? ` · ещё ${count - 1}` : ''}</div>
+        <div className="title ellipsis">{job.note || 'Анализ фото'}</div>
+        <div className="small" role="status">
+          {queued ? job.error || 'В очереди до подключения к сети' : 'ИИ считает калории и БЖУ'}
+          {count > 1 ? ` · ещё ${count - 1}` : ''}
+        </div>
       </div>
-      <span className="spinner" style={{ color: 'var(--primary)' }} />
+      {queued
+        ? <button className="icon-btn" aria-label="Повторить подключение" onClick={retry}><IcRefresh size={18} /></button>
+        : <span className="spinner" style={{ color: 'var(--primary)' }} />}
     </div>
   )
 }
