@@ -95,7 +95,7 @@ export function finalize(raw: Raw): AnalysisResult {
     if (drift) return 'Сумма продуктов расходится с итогом. Проверьте состав и порции.'
     if (!missing && mismatch(calories, macroCalories(macros))) return 'Калории расходятся с БЖУ. Уточните состав.'
     const unusual = rows.find(r => r.unusual)
-    if (unusual) return `У «${unusual.item.name}» оценка ИИ отличается от справочной. Проверьте вес и способ приготовления.`
+    if (unusual) return `Для продукта «${unusual.item.name}» сохранена оценка ИИ. Она отличается от справочной. Уточните вес или способ приготовления.`
     return text(raw.clarification).trim().slice(0, 160)
   }
   const warning = [reason(), missing && MISSING_MACROS].filter(Boolean).join(' ')

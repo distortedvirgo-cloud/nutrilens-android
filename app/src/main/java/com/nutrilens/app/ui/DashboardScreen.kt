@@ -834,10 +834,7 @@ fun DashboardScreen(
                 MealCard(
                     meal = meal,
                     refining = meal.meal.id in refiningMealIds,
-                    onClick = {
-                        detailsMealId = meal.meal.id
-                        detailItems = emptyList()
-                    },
+                    onClick = { detailsMealId = meal.meal.id },
                     modifier = Modifier.animateItem()
                 )
             }

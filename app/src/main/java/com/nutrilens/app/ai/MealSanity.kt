@@ -132,7 +132,7 @@ fun finalizeMeal(result: MealAnalysisResult): MealAnalysisResult {
         rows.any { it.item.calories <= 0 } -> "Часть состава без калорий. Учтена общая оценка блюда."
         drift -> "Сумма продуктов расходится с итогом. Проверьте состав и порции."
         !missing && mismatch(calories, atwaterKcal(p, f, c)) -> "Калории расходятся с БЖУ. Уточните состав."
-        rows.any { it.unusual } -> "У «${rows.first { it.unusual }.item.name}» оценка ИИ отличается от справочной. Проверьте вес и способ приготовления."
+        rows.any { it.unusual } -> "Для продукта «${rows.first { it.unusual }.item.name}» сохранена оценка ИИ. Она отличается от справочной. Уточните вес или способ приготовления."
         else -> question
     }
     val warning = listOf(reason, if (missing) MISSING_MACROS else "").filter { it.isNotBlank() }
