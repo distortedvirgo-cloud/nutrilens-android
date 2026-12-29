@@ -1,3 +1,5 @@
+import { finalize } from './mealSanity'
+export { finalize }
 // Gemini из браузера: тот же запрос, схема ответа и пост-обработка, что в
 // Android (GeminiApi.kt + MealSanity.kt). Ключ хранится только на устройстве.
 import { buildMealAnalysisPrompt } from './prompt'
@@ -29,22 +31,23 @@ const SCHEMA = {
   type: 'OBJECT',
   properties: {
     name: S, calories: N, protein: N, fat: N, carbs: N, aiThoughts: S, reasoning: S,
-    confidence_score: N, health_score: N, health_note: S,
+    clarification: S, confidence_score: N, health_score: N, health_note: S,
     items: {
       type: 'ARRAY',
       items: {
         type: 'OBJECT',
         properties: {
           name: S, estimated_weight_g: N, portion_basis: S, calorie_density: N,
+          nutrition_source: S, protein_per_100g: N, fat_per_100g: N, carbs_per_100g: N,
           calories: N, protein: N, fat: N, carbs: N, breakdown: S
         },
         // Сначала чем оценён вес и расчёт, потом числа — модель считает, а не подгоняет.
-        propertyOrdering: ['name', 'portion_basis', 'estimated_weight_g', 'calorie_density', 'breakdown', 'calories', 'protein', 'fat', 'carbs'],
+        propertyOrdering: ['name', 'portion_basis', 'estimated_weight_g', 'nutrition_source', 'calorie_density', 'protein_per_100g', 'fat_per_100g', 'carbs_per_100g', 'breakdown', 'calories', 'protein', 'fat', 'carbs'],
         required: ['name', 'estimated_weight_g', 'portion_basis', 'calorie_density', 'calories', 'protein', 'fat', 'carbs', 'breakdown']
       }
     }
   },
-  propertyOrdering: ['reasoning', 'items', 'name', 'calories', 'protein', 'fat', 'carbs', 'aiThoughts', 'confidence_score', 'health_score', 'health_note'],
+  propertyOrdering: ['reasoning', 'items', 'name', 'calories', 'protein', 'fat', 'carbs', 'aiThoughts', 'clarification', 'confidence_score', 'health_score', 'health_note'],
   required: ['name', 'calories', 'protein', 'fat', 'carbs', 'aiThoughts', 'reasoning', 'confidence_score', 'items']
 }
 
@@ -160,73 +163,6 @@ export async function post(apiKey: string, body: unknown, signal?: AbortSignal):
 }
 
 export const stripFence = (s: string) => s.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim()
-const num = (v: unknown) => {
-  const n = typeof v === 'number' ? v : parseFloat(String(v ?? ''))
-  return Number.isFinite(n) && n > 0 ? n : 0
-}
-const round1 = (v: number) => Math.round(v * 10) / 10
-const atwater = (p: number, f: number, c: number) => p * 4 + f * 9 + c * 4
-
-/** Чистка продукта: отрицательные/пустые → 0, калории из БЖУ или «вес × плотность». */
-function sanitizeItem(raw: Record<string, unknown>): MealItem {
-  let weight = num(raw.estimated_weight_g)
-  const density = num(raw.calorie_density)
-  const protein = num(raw.protein), fat = num(raw.fat), carbs = num(raw.carbs)
-  let calories = num(raw.calories)
-  const fromMacros = atwater(protein, fat, carbs)
-  if (calories <= 0 && fromMacros > 0) calories = fromMacros
-  if (calories <= 0 && weight > 0 && density > 0) calories = (weight * density) / 100
-  if (weight <= 0 && calories > 0 && density > 0) weight = (calories / density) * 100
-  return {
-    name: String(raw.name ?? '').trim(),
-    weightG: Math.round(weight),
-    calorieDensity: density,
-    calories: Math.round(calories),
-    protein: round1(protein), fat: round1(fat), carbs: round1(carbs),
-    breakdown: String(raw.breakdown ?? ''),
-    portionBasis: String(raw.portion_basis ?? '')
-  }
-}
-
-/** Итоги сверяются с суммой продуктов (как fixMealDrift + finalizeMeal в Android). */
-export function finalize(raw: Record<string, unknown>): AnalysisResult {
-  const items = ((raw.items as Record<string, unknown>[]) ?? []).map(sanitizeItem).filter((i) => i.name || i.calories > 0)
-  let calories = num(raw.calories), protein = num(raw.protein), fat = num(raw.fat), carbs = num(raw.carbs)
-  if (items.length) {
-    const sum = items.reduce((a, i) => ({ c: a.c + i.calories, p: a.p + i.protein, f: a.f + i.fat, k: a.k + i.carbs }), { c: 0, p: 0, f: 0, k: 0 })
-    if (calories <= 0) calories = sum.c
-    if (protein <= 0) protein = sum.p
-    if (fat <= 0) fat = sum.f
-    if (carbs <= 0) carbs = sum.k
-    if (items.every(i => i.calories > 0) && Math.abs(sum.c - calories) > Math.max(30, calories * 0.1)) {
-      calories = sum.c
-      if (sum.p + sum.f + sum.k > 0) {
-        protein = sum.p
-        fat = sum.f
-        carbs = sum.k
-      }
-    }
-  }
-  if (calories <= 0) calories = atwater(protein, fat, carbs)
-  const name = String(raw.name ?? '').trim() || items.map((i) => i.name).filter(Boolean).join(', ') || 'Приём пищи'
-  const fromMacros = atwater(protein, fat, carbs)
-  const mismatch = calories > 0 && fromMacros > 0 ? Math.abs(calories - fromMacros) / calories : 0
-  let confidence = num(raw.confidence_score)
-  if (confidence > 0) confidence = mismatch > 0.35 ? Math.min(5, Math.max(1, confidence)) : Math.min(10, Math.max(1, confidence))
-  const hs = raw.health_score == null ? null : Math.min(100, Math.max(0, num(raw.health_score)))
-  return {
-    name,
-    calories: Math.round(calories),
-    protein: round1(protein), fat: round1(fat), carbs: round1(carbs),
-    aiThoughts: String(raw.aiThoughts ?? ''),
-    reasoning: String(raw.reasoning ?? ''),
-    confidenceScore: confidence,
-    healthScore: hs,
-    healthNote: raw.health_note ? String(raw.health_note) : null,
-    items
-  }
-}
-
 export async function analyzeMealGemini(opts: {
   apiKey: string
   images: string[] // base64 JPEG без префикса

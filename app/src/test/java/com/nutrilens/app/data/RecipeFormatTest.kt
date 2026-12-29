@@ -51,4 +51,36 @@ class RecipeFormatTest {
         val e = runCatching { RecipeAi.parse("""{"is_recipe":false,"reason":"это видео про котов"}""", RecipeAi.Input(kind = "video")) }.exceptionOrNull()
         assertTrue(e?.message.orEmpty().contains("котов"))
     }
+
+    @Test fun `сухая крупа и масло считаются на весь рецепт и делятся на выход один раз`() {
+        val raw = """{"servings":3,"ingredients":[
+            {"name":"Рис","amount":200,"unit":"г","kcal_per_100g":350,"protein_per_100g":7,"fat_per_100g":1,"carbs_per_100g":78},
+            {"name":"Масло","amount":20,"unit":"г","grams":5,"kcal_per_100g":900,"protein_per_100g":0,"fat_per_100g":100,"carbs_per_100g":0}],
+            "steps":["Смешать"],"nutrition_per_serving":{"calories":270,"protein":4,"fat":1,"carbs":60}}"""
+        val r = RecipeAi.parse(raw, RecipeAi.Input("text")).first
+        assertEquals(745.0, r.nutrition.calories * r.servings, 0.00001)
+        assertEquals(14.0, r.nutrition.protein * r.servings, 0.00001)
+        assertEquals(7.0, r.nutrition.fat * r.servings, 0.00001)
+        assertEquals(156.0, r.nutrition.carbs * r.servings, 0.00001)
+        assertEquals(45.0, r.ingredients.last().calories!!, 0.00001)
+    }
+
+    @Test fun `неизвестные показатели не обнуляют итог и не превращаются в калории по неполным БЖУ`() {
+        val raw = """{"ingredients":[{"name":"Йогурт","grams":200,"protein_per_100g":9,"fat_per_100g":-1}],
+            "steps":["Подать"],"nutrition_per_serving":{"calories":150,"fat":5,"carbs":8}}"""
+        val r = RecipeAi.parse(raw, RecipeAi.Input("text")).first
+        assertEquals(1, r.servings)
+        assertEquals(RecipeNutrition(150.0, 18.0, 5.0, 8.0), r.nutrition)
+        assertNull(r.ingredients.single().calories)
+        assertNull(r.ingredients.single().fat)
+        assertTrue(r.tips.any { it.contains("всё блюдо") })
+    }
+
+    @Test fun `масса порции берётся из выхода готового блюда`() {
+        assertEquals(1.0, RecipeFormat.portionsForWeight(4, 900.0, 225.0)!!, 0.00001)
+        assertEquals(1.5, RecipeFormat.portionsForWeight(6, 900.0, 225.0)!!, 0.00001)
+        assertNull(RecipeFormat.portionsForWeight(2, 0.0, 1.0))
+        assertNull(RecipeFormat.portionsForWeight(2, 500.0, 501.0))
+        assertNull(RecipeFormat.portionsForWeight(2, 500.0, Double.NaN))
+    }
 }

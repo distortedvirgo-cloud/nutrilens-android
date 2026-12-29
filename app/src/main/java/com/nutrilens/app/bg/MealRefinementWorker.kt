@@ -10,6 +10,8 @@ import com.nutrilens.app.ai.ImagePrep
 import com.nutrilens.app.ai.analyzeMealCascade
 import com.nutrilens.app.ai.buildRecentMealsContext
 import com.nutrilens.app.data.MealItemEntity
+import com.nutrilens.app.data.MISSING_MACROS
+import com.nutrilens.app.data.MealPortion
 import com.nutrilens.app.data.NutriLensDatabase
 import com.nutrilens.app.data.SettingsRepository
 import com.nutrilens.app.notifications.NotificationHelper
@@ -45,42 +47,34 @@ class MealRefinementWorker(
             NotificationHelper.mainActivityPendingIntent(applicationContext, jobId.hashCode()),
             ongoing = true
         )
-        dao.setStatus(jobId, "RUNNING", null)
-
         return try {
-            val meal = db.mealDao().mealById(job.mealId)
-                ?: throw RuntimeException("Блюдо не найдено (уже удалено?)")
+            val original = db.withTransaction {
+                check(dao.byId(jobId)?.status in listOf("QUEUED", "RUNNING")) { "Уточнение больше не актуально" }
+                dao.setStatus(jobId, "RUNNING", null)
+                val meal = db.mealDao().mealById(job.mealId)
+                    ?: throw RuntimeException("Блюдо не найдено (уже удалено?)")
+                MealPortion(meal, db.mealDao().itemsByMeal(job.mealId))
+            }
+            val (meal, items) = original
             val images = db.mealDao().imagesByMealList(job.mealId)
                 .filter { it.kind == "FULL" }
                 .map { ImagePrep.readBytes(File(it.path)) }
-            val items = db.mealDao().itemsByMeal(job.mealId)
             val settings = SettingsRepository(db.settingsDao()).get()
 
             // Текущий результат как исходная точка: модель правит, а не придумывает заново.
-            val currentResultContext = buildString {
-                append("Название: ${meal.name}\n")
-                append("КБЖУ: ${meal.calories.roundToInt()} ккал, " +
-                    "Б ${meal.protein.roundToInt()} / Ж ${meal.fat.roundToInt()} / " +
-                    "У ${meal.carbs.roundToInt()}\n")
-                if (items.isNotEmpty()) {
-                    append("По продуктам:\n")
-                    items.forEach { item ->
-                        append("- ${item.name}: ${item.weightG.roundToInt()} г, " +
-                            "${item.calories.roundToInt()} ккал " +
-                            "(Б${item.protein.roundToInt()} Ж${item.fat.roundToInt()} " +
-                            "У${item.carbs.roundToInt()})\n")
-                    }
-                }
-            }
-
+            val currentResultContext = original.refinementContext()
             val recent = buildRecentMealsContext(
-                db.mealDao().recentMeals(MealAnalysisWorker.RECENT_MEALS_LIMIT).asReversed()
+                db.mealDao().recentMeals(MealAnalysisWorker.RECENT_MEALS_LIMIT).filterNot { it.id == meal.id }.asReversed()
             )
             val result = analyzeMealCascade(
                 settings, images, job.correction, recent, currentResultContext
             )
 
             result.requireMeal()
+            if (MISSING_MACROS in result.aiThoughts && MISSING_MACROS !in meal.aiThoughts &&
+                meal.protein + meal.fat + meal.carbs > 0.0) {
+                throw RuntimeException("В уточнении нет полных БЖУ. Старая запись сохранена. Уточните состав или измените порцию вручную.")
+            }
             db.withTransaction {
                 check(dao.byId(jobId)?.status == "RUNNING") { "Задача уточнения уже завершена" }
                 check(db.mealDao().mealById(meal.id) == meal && db.mealDao().itemsByMeal(meal.id) == items) {

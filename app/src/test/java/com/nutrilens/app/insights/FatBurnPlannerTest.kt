@@ -148,4 +148,55 @@ class FatBurnPlannerTest {
         assertEquals(22.25, t.last().trend, 1e-9)
         assertTrue(Trend.smooth(pts).last().trend < 21.0)
     }
+
+    private fun sample() = FatBurnPlanner.Input(
+        male = true, heightCm = 180.0, weightKg = 80.0, fatPercent = 20.0, targetFatPercent = 13.0,
+        today = d0, phaseStart = d0.minusDays(36),
+        weights = (0L..21L).map { DayValue(d0.minusDays(it), 80.0) },
+        dailyCalories = (1L..21L).map { DayValue(d0.minusDays(it), 2450.0, 2000.0) }
+    )
+
+    @Test fun `еда и взвешивания должны покрывать одни дни`() {
+        val input = sample()
+        assertEquals(2450.0, FatBurnPlanner.compute(input).tdee, 0.01)
+        val partial = input.copy(dailyCalories = input.dailyCalories.mapIndexed { i, day ->
+            if (i < 10) day.copy(value = 900.0) else day
+        })
+        assertFalse(FatBurnPlanner.compute(partial).observed)
+        assertEquals(11, FatBurnPlanner.dataStatus(partial).loggedDays)
+        val disjoint = input.copy(weights = input.weights.take(11), dailyCalories = input.dailyCalories.takeLast(10))
+        assertFalse(FatBurnPlanner.compute(disjoint).observed)
+        assertEquals(0, FatBurnPlanner.dataStatus(disjoint).loggedDays)
+        val recent = input.copy(phaseStart = d0.minusDays(7), tdeeHint = 2400.0)
+        assertFalse(FatBurnPlanner.compute(recent).observed)
+        assertEquals(2400.0, FatBurnPlanner.compute(recent).tdee, 0.01)
+    }
+
+    @Test fun `скачок веса и один дополнительный шаг не сдвигают расход на сотни калорий`() {
+        val sparse = sample().copy(weights = listOf(0L, 7L, 14L, 21L).map {
+            DayValue(d0.minusDays(it), if (it == 0L) 81.0 else 80.0)
+        })
+        val plan = FatBurnPlanner.compute(sparse)
+        assertTrue(plan.observed)
+        assertEquals(2450.0, plan.tdee, 0.01)
+        assertEquals(FatBurnPlanner.activityFromSteps(List(14) { 7499 })!!,
+            FatBurnPlanner.activityFromSteps(List(14) { 7500 })!!, 0.0001)
+    }
+
+    @Test fun `нельзя снижать цель при систематическом расхождении с планом`() {
+        val input = sample().copy(previousCalories = 2000.0)
+        val ctx = FatBurnPlanner.CheckInContext(
+            null, null, null, 0.0, 7, 5, 7, FatBurnPlanner.MuscleSignal.GREEN, false, 1,
+            daysInPhase = 36, previousRatePercent = 0.0
+        )
+        for (kcal in listOf(1600.0, 2450.0)) {
+            val days = input.dailyCalories.map { it.copy(value = kcal) }
+            val result = FatBurnPlanner.checkIn(input.copy(dailyCalories = days), ctx)
+            assertEquals(2000.0, result.plan.calories, 0.01)
+            assertEquals(0, result.flatWeeks)
+            assertNull(result.ratePercent)
+        }
+        val ok = input.copy(dailyCalories = input.dailyCalories.map { it.copy(value = 2000.0) })
+        assertEquals(1900.0, FatBurnPlanner.checkIn(ok, ctx).plan.calories, 0.01)
+    }
 }

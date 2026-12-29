@@ -186,11 +186,11 @@ function renumber(phases: Phase[]): Phase[] {
  * Сменили цель посреди программы: пройденные этапы остаются, текущий блок
  * и всё после — заново от процента на старте блока (перерыв — от текущего).
  */
-export function retargetProgram(p: Program, target: number, fatNow: number | null, weight: number): Program {
+export function retargetProgram(p: Program, target: number, fatNow: number | null, weight: number, pace?: Pace | null): Program {
   const cur = p.phases[p.currentPhase]
   if (p.completedDate || cur.type === 'maintenance') return { ...p, target }
   const from = cur.type === 'block' ? (cur.startFat ?? fatNow ?? p.startFat) : (fatNow ?? p.startFat)
-  const fresh = buildPhases(from, target, weight, p.female)
+  const fresh = buildPhases(from, target, weight, p.female, 1, pace)
   const done = p.phases.slice(0, p.currentPhase)
   const phases = cur.type === 'block'
     ? [...done, { ...fresh[0], startDate: cur.startDate, startFat: cur.startFat, pausedDays: cur.pausedDays, checkins: cur.checkins, flatWeeks: cur.flatWeeks }, ...fresh.slice(1)]
@@ -391,7 +391,7 @@ export function resumeProgram(p: Program, today: string): Program {
   const ph = p.phases[i]
   const from = ph.startDate && p.pausedSince < ph.startDate ? ph.startDate : p.pausedSince
   const add = Math.max(0, daysBetween(from, today))
-  return { ...p, pausedSince: null, resumedAt: today, phases: p.phases.map((x, k) => (k === i ? { ...x, pausedDays: x.pausedDays + add } : x)) }
+  return { ...p, pausedSince: null, resumedAt: today, phases: p.phases.map((x, k) => (k === i ? { ...x, pausedDays: x.pausedDays + add, flatWeeks: 0 } : x)) }
 }
 
 // ---------- Тексты ----------

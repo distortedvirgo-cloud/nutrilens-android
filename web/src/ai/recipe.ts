@@ -39,13 +39,13 @@ export type RecipeDraft = Omit<Recipe, 'id' | 'cover' | 'favorite' | 'createdAt'
 
 const CATEGORIES: RecipeCategory[] = ['breakfast', 'lunch', 'dinner', 'snack', 'dessert', 'drink']
 
-const S = { type: 'STRING' }, N = { type: 'NUMBER' }, NN = { type: 'NUMBER', nullable: true }
+const S = { type: 'STRING' }, NN = { type: 'NUMBER', nullable: true }
 const SCHEMA = {
   type: 'OBJECT',
   properties: {
     is_recipe: { type: 'BOOLEAN' }, reason: S,
     title: S, description: S, emoji: S,
-    servings: N, total_minutes: NN,
+    servings: { type: 'INTEGER', nullable: true }, total_minutes: NN,
     difficulty: { type: 'STRING', enum: ['easy', 'medium', 'hard'] },
     category: { type: 'STRING', enum: CATEGORIES },
     tags: { type: 'ARRAY', items: S },
@@ -53,14 +53,14 @@ const SCHEMA = {
       type: 'ARRAY',
       items: {
         type: 'OBJECT',
-        properties: { name: S, amount: NN, unit: S, grams: NN, calories: NN, emoji: S, group: S, note: S },
-        propertyOrdering: ['name', 'emoji', 'amount', 'unit', 'grams', 'calories', 'group', 'note'],
+        properties: { name: S, amount: NN, unit: S, grams: NN, kcal_per_100g: NN, protein_per_100g: NN, fat_per_100g: NN, carbs_per_100g: NN, emoji: S, group: S, note: S },
+        propertyOrdering: ['name', 'emoji', 'amount', 'unit', 'grams', 'kcal_per_100g', 'protein_per_100g', 'fat_per_100g', 'carbs_per_100g', 'group', 'note'],
         required: ['name', 'emoji', 'unit']
       }
     },
     steps: { type: 'ARRAY', items: { type: 'OBJECT', properties: { text: S, minutes: NN }, required: ['text'] } },
     nutrition_per_serving: {
-      type: 'OBJECT', properties: { calories: N, protein: N, fat: N, carbs: N },
+      type: 'OBJECT', properties: { calories: NN, protein: NN, fat: NN, carbs: NN },
       required: ['calories', 'protein', 'fat', 'carbs']
     },
     tips: { type: 'ARRAY', items: S },
@@ -72,7 +72,7 @@ const SCHEMA = {
 
 const JSON_SHAPE = `{"is_recipe": true, "reason": "", "title": "", "description": "", "emoji": "🍝", "servings": 2, "total_minutes": 30,
 "difficulty": "easy|medium|hard", "category": "breakfast|lunch|dinner|snack|dessert|drink", "tags": [""],
-"ingredients": [{"name": "", "emoji": "🍅", "amount": 2, "unit": "шт", "grams": 240, "calories": 43, "group": "", "note": ""}],
+"ingredients": [{"name": "", "emoji": "🍅", "amount": 2, "unit": "шт", "grams": 240, "kcal_per_100g": 18, "protein_per_100g": 0.9, "fat_per_100g": 0.2, "carbs_per_100g": 3.9, "group": "", "note": ""}],
 "steps": [{"text": "", "minutes": 5}], "nutrition_per_serving": {"calories": 0, "protein": 0, "fat": 0, "carbs": 0}, "tips": [""], "cover_time_sec": 42}`
 
 const KIND_LABEL: Record<RecipeSourceKind, string> = {
@@ -87,8 +87,11 @@ export function buildRecipePrompt(src: RecipeInput, hasVideo: boolean): string {
     'ПРАВИЛА:',
     '- Пиши по-русски, даже если источник на другом языке. Название — короткое и аппетитное, description — 1–2 предложения о блюде.',
     '- Ингредиенты: метрические единицы (г, мл, шт, ст. л., ч. л., щепотка). amount — число на ВСЕ порции рецепта; «по вкусу» — amount null, unit «по вкусу».',
-    '- grams — примерный вес ингредиента на весь рецепт; calories — его ккал на весь рецепт по справочным значениям.',
-    '- nutrition_per_serving — КБЖУ одной порции: сумма calories ингредиентов / servings, и 4×белки + 9×жиры + 4×углеводы ≈ калории.',
+    '- servings — целое число порций всего готового блюда из источника. Если выход не указан, верни null, а nutrition_per_serving рассчитай на всё блюдо как на одну порцию.',
+    '- grams — масса съедобной части ингредиента на весь рецепт в том состоянии, в каком его взвешивали. Не смешивай сухой и варёный, сырой и готовый продукт. Укажи состояние в note. Вода при варке меняет вес блюда, но не его калорийность.',
+    '- Учитывай только масло и соусы, попавшие в блюдо. Не добавляй масло по умолчанию и не учитывай его дважды в готовом продукте и отдельной строкой. Если точный расход неизвестен, отметь оценку в note.',
+    '- kcal_per_100g, protein_per_100g, fat_per_100g, carbs_per_100g — ккал и граммы БЖУ на 100 г в том же состоянии, что grams. Приоритет у этикетки и указанных пользователем данных. Не переноси значения на порцию в эти поля. Для неизвестного числа верни null, для подтверждённого нуля — 0.',
+    '- nutrition_per_serving — КБЖУ одной порции. По каждому показателю умножь значение на 100 г на grams / 100, сложи по ингредиентам и раздели на servings. Сохраняй дробные значения до конца расчёта.',
     '- emoji ингредиента — ОДИН эмодзи, максимально похожий на продукт: 🍅 помидор, 🧅 лук, 🧄 чеснок, 🥕 морковь, 🥔 картофель, 🫑 перец, 🌶️ острый перец, 🥒 огурец, 🥬 салат/капуста, 🌿 зелень, 🍄 грибы, 🥑 авокадо, 🍋 лимон, 🍎 яблоко, 🍌 банан, 🫐 ягоды, 🥚 яйцо, 🥛 молоко/сливки, 🧀 сыр/творог, 🧈 сливочное масло, 🫒 растительное масло, 🍗 курица, 🥩 мясо, 🥓 бекон, 🐟 рыба, 🦐 морепродукты, 🍚 рис/крупы, 🍝 паста, 🍞 хлеб, 🌾 мука, 🧂 соль/специи, 🍯 мёд, 🍫 шоколад, 🥜 орехи, 💧 вода. Нет точного — ближайший по смыслу.',
     '- emoji рецепта — одно эмодзи готового блюда.',
     '- group — подраздел («Тесто», «Соус», «Для подачи»), если в рецепте есть части; иначе пусто. note — уточнение («комнатной температуры»), можно пусто.',
@@ -213,8 +216,9 @@ export async function extractRecipe(settings: Settings, src: RecipeInput): Promi
 // ---------- Разбор ответа ----------
 
 const num = (v: unknown): number | null => {
-  const n = typeof v === 'number' ? v : parseFloat(String(v ?? '').replace(',', '.'))
-  return Number.isFinite(n) ? n : null
+  if (typeof v !== 'number' && (typeof v !== 'string' || !v.trim())) return null
+  const n = typeof v === 'number' ? v : Number(v.replace(',', '.'))
+  return Number.isFinite(n) && n >= 0 ? n : null
 }
 const str = (v: unknown, max = 400) => String(v ?? '').trim().slice(0, max)
 const firstEmoji = (v: unknown, fallback: string) => {
@@ -223,36 +227,69 @@ const firstEmoji = (v: unknown, fallback: string) => {
   return m ? m[0] : fallback
 }
 
+function ingredient(x: Record<string, unknown>): RecipeIngredient {
+  const unit = str(x.unit, 20)
+  const amount = num(x.amount) || null
+  const u = unit.toLowerCase().replace(/[.]+$/, '')
+  const grams = num(x.grams) ?? (['г','грамм','грамма','граммов','g'].includes(u) ? amount
+    : amount && (u === 'кг' || u === 'kg') ? amount * 1000 : null)
+  const scaled = (key: string, max: number) => {
+    const density = num(x[key])
+    return grams != null && density != null && density <= max ? num(grams * density / 100) : null
+  }
+  const protein = scaled('protein_per_100g', 100)
+  const fat = scaled('fat_per_100g', 100)
+  const carbs = scaled('carbs_per_100g', 100)
+  const validMass = grams == null || (protein ?? 0) + (fat ?? 0) + (carbs ?? 0) <= grams * 1.02
+  const macros = validMass && protein != null && fat != null && carbs != null ? protein * 4 + fat * 9 + carbs * 4 : null
+  const legacy = num(x.calories)
+  const energy = scaled('kcal_per_100g', 900) ?? (grams == null || (legacy != null && legacy <= grams * 9 + 0.5) ? legacy : null)
+  return {
+    name: str(x.name, 80), amount, unit, grams,
+    calories: energy != null && energy > 0 ? energy : macros,
+    protein: validMass ? protein : null, fat: validMass ? fat : null, carbs: validMass ? carbs : null,
+    emoji: firstEmoji(x.emoji, '🥄'), group: str(x.group, 40), note: str(x.note, 80)
+  }
+}
+
 export function parseRecipe(text: string): RecipeDraft {
   let j: Record<string, unknown>
   try { j = JSON.parse(stripFence(text)) } catch { throw new Error('ИИ вернул непонятный ответ — попробуй ещё раз') }
   if (j.is_recipe === false) throw new Error(`Не нашёл здесь рецепта${j.reason ? `: ${str(j.reason, 160)}` : ''}`)
-  const ingredients: RecipeIngredient[] = (Array.isArray(j.ingredients) ? j.ingredients : [])
-    .map((x: Record<string, unknown>) => ({
-      name: str(x.name, 80),
-      amount: num(x.amount),
-      unit: str(x.unit, 20),
-      grams: num(x.grams),
-      calories: num(x.calories),
-      emoji: firstEmoji(x.emoji, '🥄'),
-      group: str(x.group, 40),
-      note: str(x.note, 80)
-    }))
-    .filter((i) => i.name)
-  const steps = (Array.isArray(j.steps) ? j.steps : [])
+  const rows = Array.isArray(j.ingredients) ? j.ingredients : []
+  const ingredients = rows.filter(x => x && typeof x === 'object').map(ingredient).filter(i => i.name)
+  const steps = (Array.isArray(j.steps) ? j.steps : []).filter(Boolean)
     .map((x: Record<string, unknown> | string) => typeof x === 'string'
       ? { text: str(x, 600), minutes: null }
       : { text: str(x.text, 600), minutes: num(x.minutes) })
     .filter((s) => s.text)
   if (!ingredients.length || !steps.length) throw new Error('Не получилось собрать рецепт: нет ингредиентов или шагов')
-  const servings = Math.min(20, Math.max(1, Math.round(num(j.servings) ?? 2)))
+  const count = num(j.servings)
+  const specified = count != null && count >= 1 && count <= 2147483647 && Number.isInteger(count)
+  const servings = specified ? count : 1
   const n = (j.nutrition_per_serving ?? {}) as Record<string, unknown>
-  let calories = num(n.calories) ?? 0
-  const protein = num(n.protein) ?? 0, fat = num(n.fat) ?? 0, carbs = num(n.carbs) ?? 0
-  // Калорийность сверяем с ингредиентами: сумма ингредиентов надёжнее итоговой цифры.
-  const fromItems = ingredients.reduce((a, i) => a + (i.calories ?? 0), 0) / servings
-  if (ingredients.every(i => i.calories != null) && fromItems > 0 && (calories <= 0 || Math.abs(fromItems - calories) > Math.max(60, calories * 0.25))) calories = fromItems
-  if (calories <= 0) calories = protein * 4 + fat * 9 + carbs * 4
+  const perServing = (key: 'protein' | 'fat' | 'carbs' | 'calories') => {
+    if (ingredients.length !== rows.length) return null
+    let sum = 0
+    for (const i of ingredients) {
+      const v = i[key]
+      if (v == null) return null
+      sum += v
+    }
+    return num(sum / servings)
+  }
+  const protein = perServing('protein') ?? num(n.protein)
+  const fat = perServing('fat') ?? num(n.fat)
+  const carbs = perServing('carbs') ?? num(n.carbs)
+  const sum = perServing('calories')
+  const fromItems = sum != null && ingredients.some(i => i.calories === 0) &&
+    (num(n.calories) ?? 0) > sum + Math.max(30, .1 * sum) ? null : sum
+  const calories = fromItems || num(n.calories) ||
+    (protein != null && fat != null && carbs != null ? protein * 4 + fat * 9 + carbs * 4 : 0)
+  const tips = (Array.isArray(j.tips) ? j.tips : []).map(t => str(t, 300)).filter(Boolean).slice(0, 3)
+  if (!specified) tips.push('Выход не указан. За одну порцию принято всё блюдо.')
+  if (fromItems == null) tips.push('Для части ингредиентов калорийность неизвестна. Проверьте итог перед записью.')
+  const incomplete = protein == null || fat == null || carbs == null
   const category = CATEGORIES.includes(j.category as RecipeCategory) ? (j.category as RecipeCategory) : 'lunch'
   const difficulty = (['easy', 'medium', 'hard'] as const).find((d) => d === j.difficulty) ?? 'medium'
   return {
@@ -266,8 +303,8 @@ export function parseRecipe(text: string): RecipeDraft {
     tags: (Array.isArray(j.tags) ? j.tags : []).map((t) => str(t, 24)).filter(Boolean).slice(0, 4),
     ingredients,
     steps,
-    nutrition: { calories: Math.round(calories), protein: Math.round(protein), fat: Math.round(fat), carbs: Math.round(carbs) },
-    tips: (Array.isArray(j.tips) ? j.tips : []).map((t) => str(t, 300)).filter(Boolean).slice(0, 3),
+    nutrition: { calories, protein: protein ?? 0, fat: fat ?? 0, carbs: carbs ?? 0, incomplete },
+    tips,
     coverTimeSec: (() => { const t = num(j.cover_time_sec); return t != null && t >= 0 ? t : null })()
   }
 }

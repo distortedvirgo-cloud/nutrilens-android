@@ -3,6 +3,7 @@ package com.nutrilens.app.insights
 import java.time.LocalDate
 import java.time.temporal.ChronoUnit
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 /**
@@ -32,6 +33,19 @@ object FatBurnPlanner {
     /** День с записями меньше 800 ккал — скорее недозаписан, в расчёт не идёт. */
     const val MIN_DAY_KCAL = 800.0
     const val KCAL_PER_KG = 7700.0
+
+    /** Для адаптации считаем только достаточно заполненные дни. Сам дневник не меняется. */
+    fun hasEnoughFood(kcal: Double, goal: Double): Boolean =
+        kcal.isFinite() && kcal >= maxOf(MIN_DAY_KCAL, 0.70 * goal)
+
+    /** Снижение оправдано только если план действительно опробован. */
+    fun caloriesOnPlan(days: List<DayValue>, goal: Double, needed: Int): Boolean {
+        val ratios = days.mapNotNull { day ->
+            val target = day.goal?.takeIf { it > 0 } ?: goal
+            if (target > 0 && hasEnoughFood(day.value, target)) day.value / target else null
+        }
+        return ratios.count { it in 0.90..1.10 } >= needed && ratios.average() in 0.90..1.10
+    }
 
     /** После первого плана калории меняются не больше чем на ±150 за пересчёт. */
     const val MAX_STEP_KCAL = 150.0
@@ -77,7 +91,7 @@ object FatBurnPlanner {
     const val RED_STOP_WEEKS = 3
 
     /** Значение на дату: вес (кг) или калории за день. */
-    data class DayValue(val date: LocalDate, val value: Double)
+    data class DayValue(val date: LocalDate, val value: Double, val goal: Double? = null)
 
     data class Input(
         val male: Boolean,
@@ -99,7 +113,8 @@ object FatBurnPlanner {
         /** Начало текущего этапа программы: темп считается только внутри этапа. */
         val phaseStart: LocalDate? = null,
         /** Расход прошлого плана — пока окно захватывает прошлый этап, он надёжнее «факта». */
-        val tdeeHint: Double? = null
+        val tdeeHint: Double? = null,
+        val hintObserved: Boolean = false
     )
 
     /** Хватает ли данных для фактического расхода и чего не хватает. */
@@ -114,8 +129,8 @@ object FatBurnPlanner {
             get() {
                 if (enough) return null
                 val parts = mutableListOf<String>()
-                val needDays = MIN_LOGGED_DAYS - loggedDays
-                if (needDays > 0) parts += "ещё $needDays ${plural(needDays, "день", "дня", "дней")} с записями еды"
+                val needDays = maxOf(MIN_LOGGED_DAYS, CheckInPlanner.scaled(5, spanDays)) - loggedDays
+                if (needDays > 0) parts += "ещё $needDays ${plural(needDays, "день", "дня", "дней")} с достаточно полным дневником между взвешиваниями"
                 val needWeighIns = MIN_WEIGH_INS - weighIns
                 if (needWeighIns > 0) {
                     parts += "ещё $needWeighIns ${plural(needWeighIns, "взвешивание", "взвешивания", "взвешиваний")}"
@@ -169,13 +184,8 @@ object FatBurnPlanner {
         val days = steps.filter { it > 0 }
         if (days.size < 7) return null
         val avg = days.average()
-        return when {
-            avg < 5000 -> 1.35
-            avg < 7500 -> 1.45
-            avg < 10000 -> 1.55
-            avg < 12500 -> 1.65
-            else -> 1.75
-        }
+        // Бывшие ступени меняли расход сразу на сотни ккал из-за одного шага.
+        return (1.55 + (avg - 9000.0) / 25000.0).coerceIn(1.35, 1.75)
     }
 
     /** Пора ли пересчитать: плана нет, прошла неделя или дата из будущего (сменили часы). */
@@ -222,14 +232,13 @@ object FatBurnPlanner {
         val slope = win.slopeKgPerDay
         val meanKcal = win.meanKcal
         val windowObserved = win.status.enough && slope != null && meanKcal != null
-        // Окно захватывает начало этапа (перерыв ↔ блок): вода и гликоген исказят «факт» —
-        // держим расход прошлого плана, пока окно не окажется целиком внутри этапа.
-        val hint = input.tdeeHint?.takeIf { win.crossesPhase && it > 0 }
-        val observed = windowObserved || hint != null
+        // На старте этапа держим расход прошлого плана, пока в текущем мало данных.
+        val hint = input.tdeeHint?.takeIf { !windowObserved && win.crossesPhase && it > 0 }
+        val observed = windowObserved || (hint != null && input.hintObserved)
         val tdee = when {
             hint != null -> hint.coerceIn(baseTdee * 0.75, baseTdee * 1.30)
             // Клэмп защищает от недозаписанной еды и скачков воды.
-            windowObserved && slope != null && meanKcal != null ->
+            windowObserved ->
                 (meanKcal - slope * KCAL_PER_KG).coerceIn(baseTdee * 0.75, baseTdee * 1.30)
             else -> baseTdee
         }
@@ -239,20 +248,15 @@ object FatBurnPlanner {
         val deficit = (w * rate * KCAL_PER_KG / 7).coerceIn(tdee * 0.15, tdee * 0.25)
 
         // 5. Калории не ниже обмена в покое и бытового минимума.
-        val floor = maxOf(bmr, if (input.male) 1500.0 else 1200.0)
+        val floor = ceil(maxOf(bmr, if (input.male) 1500.0 else 1200.0) / 10.0) * 10.0
         var calories = (tdee - deficit).coerceAtLeast(floor)
 
-        // 6. Защита темпа: слишком быстро — теряем мышцы; стоит — чуть урезаем.
-        val actualWeekly = win.rateSlopeKgPerDay?.let { -it * 7 / w * 100 }
+        // 6. Защита темпа. Снижение при плато обсуждаем только по итогам чек-ина.
+        val actualWeekly = slope?.let { -it * 7 / w * 100 }
         var guardNote: String? = null
-        if (actualWeekly != null) {
-            if (actualWeekly > 1.0) {
-                calories += 100
-                guardNote = "Вес уходит слишком быстро — добавил калорий, чтобы сберечь мышцы"
-            } else if (actualWeekly < 0.2) {
-                calories -= 50
-                guardNote = "Вес стоит — немного снизил калории"
-            }
+        if (actualWeekly != null && actualWeekly > 1.0) {
+            calories += 100
+            guardNote = "Вес уходит слишком быстро — добавил калорий, чтобы сберечь мышцы"
         }
 
         // 7. Стабильность: после первого плана — не больше ±150 ккал за пересчёт.
@@ -260,7 +264,7 @@ object FatBurnPlanner {
         var limited = false
         // Первый план по данным не поднимаем резко выше того, что человек реально ел:
         // «быстрое похудение» чаще значит неполный дневник, а не огромный расход.
-        if (prev == null && observed && meanKcal != null) calories = minOf(calories, meanKcal + MAX_STEP_KCAL)
+        if (prev == null && windowObserved) calories = minOf(calories, meanKcal + MAX_STEP_KCAL)
         if (prev != null) {
             val bounded = calories.coerceIn(prev - MAX_STEP_KCAL, prev + MAX_STEP_KCAL)
             limited = abs(bounded - calories) > 1.0
@@ -317,7 +321,7 @@ object FatBurnPlanner {
         val previousProtein: Double?,
         val previousFat: Double?,
         val previousCarbs: Double?,
-        /** Темп по сглаженному тренду, % веса в неделю (плюс — худеешь); запасной, если МНК не готов. */
+        /** Темп по сглаженному тренду, % веса в неделю (плюс — худеешь); запасной, если по наклону тренда не готов. */
         val trendWeeklyPercent: Double?,
         val diaryDays: Int,
         val diaryNeeded: Int,
@@ -333,7 +337,7 @@ object FatBurnPlanner {
         val daysInPhase: Int? = null,
         /** Сколько чек-инов назад план снижали (99 — давно или никогда). */
         val checkInsSinceCut: Int = 99,
-        /** Прошлых чек-инов подряд с темпом ниже 60% цели. */
+        /** Прошлых чек-инов подряд с темпом ниже 75% цели. */
         val previousSlowWeeks: Int = 0,
         /** Прошлых чек-инов подряд с красным сигналом мышц. */
         val previousRedWeeks: Int = 0,
@@ -344,22 +348,22 @@ object FatBurnPlanner {
     data class CheckInPlan(
         val plan: Plan,
         val changed: Boolean,
-        /** Темп, по которому принималось решение (МНК, иначе тренд); null — данных мало. */
+        /** Темп, по которому принималось решение (по наклону веса внутри этапа); null — данных мало. */
         val ratePercent: Double?,
         /** Недель подряд «вес стоит» с учётом этой. */
         val flatWeeks: Int,
-        /** Недель подряд темп ниже 60% цели (включая «стоит»). */
+        /** Недель подряд темп ниже 75% цели (включая «стоит»). */
         val slowWeeks: Int = 0,
         /** Недель подряд красный сигнал мышц. */
         val redWeeks: Int = 0
     )
 
     /**
-     * Решение чек-ина (3.28). Темп — МНК внутри этапа (иначе тренд). Правила по порядку:
+     * Решение чек-ина (3.28). Темп — по наклону веса внутри этапа. Правила по порядку:
      * неполный дневник — без изменений; красный сигнал мышц или голод 5 дважды — +100,
      * но не выше «расход − 10%» и не дольше 3 недель подряд; начало этапа — темп не оцениваем;
      * быстрее 1% — +100 (с тем же потолком); водная фаза цикла — ждём; вес стоит 3 недели —
-     * дальше не режем (программа уйдёт в перерыв); темп ниже 60% цели две недели подряд —
+     * дальше не режем (программа уйдёт в перерыв); средний темп ниже 75% цели за два чек-ина при соблюдении плана —
      * −50…100, но не чаще раза в 2 чек-ина. Шаг ±150 и безопасный минимум сохраняются.
      */
     fun checkIn(input: Input, ctx: CheckInContext): CheckInPlan {
@@ -371,24 +375,31 @@ object FatBurnPlanner {
 
         val target = base.targetWeeklyPercent
         val diaryOk = ctx.diaryDays >= ctx.diaryNeeded
+        val periodStart = input.today.minusDays(ctx.periodDays.toLong())
+        val tested = diaryOk && caloriesOnPlan(
+            input.dailyCalories.filter { it.date >= periodStart && it.date < input.today &&
+                (input.phaseStart == null || it.date >= input.phaseStart) },
+            prev, ctx.diaryNeeded
+        )
+        val canReduce = tested && base.actualWeeklyPercent != null
         val flatNow = rate != null && rate < FLAT_PERCENT
         // Темп для «ниже цели» — среднее с прошлым чек-ином, если он был.
         val avgRate = rate?.let { r -> ctx.previousRatePercent?.let { (r + it) / 2 } ?: r }
         val slowNow = avgRate != null && avgRate < target * SLOW_SHARE
         // Водная фаза цикла: неделя «ниже цели» не засчитывается, но и счётчики не сбрасываем.
         val flatWeeks = when {
-            diaryOk && flatNow && ctx.waterPhase -> ctx.previousFlatWeeks
-            diaryOk && flatNow -> ctx.previousFlatWeeks + 1
+            canReduce && flatNow && ctx.waterPhase -> ctx.previousFlatWeeks
+            canReduce && flatNow -> ctx.previousFlatWeeks + 1
             else -> 0
         }
         val slowWeeks = when {
-            diaryOk && slowNow && ctx.waterPhase -> ctx.previousSlowWeeks
-            diaryOk && slowNow -> ctx.previousSlowWeeks + 1
+            canReduce && slowNow && ctx.waterPhase -> ctx.previousSlowWeeks
+            canReduce && slowNow -> ctx.previousSlowWeeks + 1
             else -> 0
         }
         val redWeeks = if (ctx.signal == MuscleSignal.RED) ctx.previousRedWeeks + 1 else 0
 
-        fun result(plan: Plan, changed: Boolean) = CheckInPlan(plan, changed, rate, flatWeeks, slowWeeks, redWeeks)
+        fun result(plan: Plan, changed: Boolean) = CheckInPlan(plan, changed, rate.takeIf { canReduce && !ctx.waterPhase }, flatWeeks, slowWeeks, redWeeks)
 
         fun keep(note: String): CheckInPlan = result(
             base.copy(
@@ -458,6 +469,12 @@ object FatBurnPlanner {
         if (rate > 1.0) {
             return boost("Вес уходит быстрее 1% в неделю — добавил {n} ккал, чтобы сберечь мышцы")
         }
+        if (slowNow && !tested) {
+            return keep("Питание за период отличается от плана. Калории не снижаю.")
+        }
+        if (slowNow && base.actualWeeklyPercent == null) {
+            return keep("Для снижения калорий нужно хотя бы 4 взвешивания за 10 дней или дольше.")
+        }
         if (slowNow && ctx.waterPhase) {
             return keep("Вес выше из-за воды перед циклом или в первые дни — это нормально. Решение по калориям — на следующей неделе")
         }
@@ -467,7 +484,7 @@ object FatBurnPlanner {
                     "на поддержке (≈ ${round10(base.tdee).roundToInt()} ккал), потом продолжим"
             )
         }
-        if (slowNow && avgRate != null) {
+        if (slowNow) {
             val pct = fmtPercent(avgRate)
             val goal = fmtPercent(target)
             return if (ctx.previousRatePercent != null) {
@@ -495,8 +512,6 @@ object FatBurnPlanner {
         val status: DataStatus,
         val slopeKgPerDay: Double?,
         val meanKcal: Double?,
-        /** Наклон только внутри этапа (без первых дней воды); null — данных мало. */
-        val rateSlopeKgPerDay: Double?,
         /** Окно начинается раньше этапа — «факт» расхода смешивает два режима. */
         val crossesPhase: Boolean
     )
@@ -508,44 +523,43 @@ object FatBurnPlanner {
      */
     private fun window(input: Input): Window {
         val start = input.today.minusDays(WINDOW_DAYS)
-        val counted = input.dailyCalories
-            .filter { it.date >= start && it.date < input.today && it.value >= MIN_DAY_KCAL }
+        val phase = input.phaseStart?.plusDays(WATER_DAYS)
+        val from = maxOf(start, phase ?: start)
         val weighIns = input.weights
-            .filter { it.date >= start && it.date <= input.today }
+            .filter { it.date >= from && it.date <= input.today && it.value in 30.0..300.0 }
+            .distinctBy { it.date }
             .sortedBy { it.date }
-        val span = if (weighIns.size >= 2) {
-            ChronoUnit.DAYS.between(weighIns.first().date, weighIns.last().date).toInt()
-        } else 0
-        val enough = counted.size >= MIN_LOGGED_DAYS && weighIns.size >= MIN_WEIGH_INS && span >= MIN_SPAN_DAYS
+        val first = weighIns.firstOrNull()?.date ?: from
+        val last = weighIns.lastOrNull()?.date ?: first
+        val span = ChronoUnit.DAYS.between(first, last).toInt()
+        // Сравниваем только еду от первого утреннего веса до утра последнего взвешивания.
+        val baseline = input.previousCalories ?: input.tdeeHint ?: (
+            370 + 21.6 * input.weightKg * (1 - (input.fatPercent ?: if (input.male) 25.0 else 32.0) / 100)
+        ) * input.activity
+        val counted = input.dailyCalories.filter { day ->
+            day.date >= first && day.date < last &&
+                hasEnoughFood(day.value, day.goal?.takeIf { it > 0 } ?: baseline)
+        }.distinctBy { it.date }
+        val rateReady = weighIns.size >= MIN_WEIGH_INS && span >= MIN_SPAN_DAYS
+        val enough = rateReady && counted.size >= maxOf(MIN_LOGGED_DAYS, CheckInPlanner.scaled(5, span))
         val status = DataStatus(counted.size, weighIns.size, span, enough)
-        val slope = if (weighIns.size >= 2 && span > 0) slope(weighIns) else null
-        val mean = if (counted.isNotEmpty()) counted.sumOf { it.value } / counted.size else null
-
-        val phaseStart = input.phaseStart
-        val rateFrom = phaseStart?.plusDays(WATER_DAYS)?.let { maxOf(it, start) } ?: start
-        val ratePoints = weighIns.filter { it.date >= rateFrom }
-        val rateSpan = if (ratePoints.size >= 2) {
-            ChronoUnit.DAYS.between(ratePoints.first().date, ratePoints.last().date).toInt()
-        } else 0
-        val rateSlope = if (ratePoints.size >= MIN_WEIGH_INS && rateSpan >= MIN_SPAN_DAYS) slope(ratePoints) else null
-        val crosses = phaseStart != null && phaseStart.plusDays(WATER_DAYS).isAfter(start)
-        return Window(status, slope, mean, rateSlope, crosses)
+        val rate = if (rateReady) slope(weighIns) else null
+        val mean = if (counted.isNotEmpty()) counted.map { it.value }.average() else null
+        return Window(status, rate, mean, phase != null && phase.isAfter(start))
     }
 
-    /** Наклон МНК: кг в день по взвешиваниям. */
-    private fun slope(points: List<DayValue>): Double? {
-        val origin = points.first().date
-        val xs = points.map { ChronoUnit.DAYS.between(origin, it.date).toDouble() }
-        val ys = points.map { it.value }
-        val mx = xs.average()
-        val my = ys.average()
-        var num = 0.0
-        var den = 0.0
-        for (i in xs.indices) {
-            num += (xs[i] - mx) * (ys[i] - my)
-            den += (xs[i] - mx) * (xs[i] - mx)
+    /** Повторная медиана наклонов. Один скачок веса от воды не задаёт весь тренд. */
+    private fun slope(points: List<DayValue>): Double {
+        fun List<Double>.median(): Double {
+            val values = sorted()
+            return (values[lastIndex / 2] + values[size / 2]) / 2
         }
-        return if (den > 0) num / den else null
+        return points.map { a ->
+            points.mapNotNull { b ->
+                val days = ChronoUnit.DAYS.between(a.date, b.date)
+                if (days == 0L) null else (b.value - a.value) / days
+            }.median()
+        }.median()
     }
 
     private fun round10(v: Double): Double = ((v / 10).roundToInt() * 10).toDouble()

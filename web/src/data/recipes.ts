@@ -4,10 +4,11 @@ import { useEffect, useState } from 'react'
 import { extractRecipe, MAX_VIDEO_BYTES, sourceKindOf, type RecipeInput } from '../ai/recipe'
 import { blobToBase64, storePhoto } from './actions'
 import { fetchText } from '../ai/net'
-import { getPhoto, getSettings, putMeal, putRecipe, uid, type Meal, type Recipe, type RecipeIngredient, type RecipeSourceKind } from './db'
+import { db, getPhoto, getSettings, notifyChanged, putRecipe, uid, type Meal, type Recipe, type RecipeIngredient, type RecipeSourceKind } from './db'
 import { LEADERBOARD_API } from './leaderboard'
 import { iso, nowTime } from './insights'
 import { effectiveCalories } from './body'
+import { MISSING_ENERGY, MISSING_MACROS, amount } from './mealPortion'
 
 // ---------- Очередь импорта (в памяти: разбор занимает 10–60 с) ----------
 
@@ -171,26 +172,43 @@ export function shoppingText(r: Recipe, servings: number): string {
   return [`${r.emoji} ${r.title} — ${servings} порц.`, ...r.ingredients.map((i) => `• ${i.name} — ${ingredientAmount(i, f)}`)].join('\n')
 }
 
+export function portionsForWeight(cookedServings: number, total: number, eaten: number): number | null {
+  if (!Number.isInteger(cookedServings) || cookedServings <= 0 || !Number.isFinite(total) ||
+      !Number.isFinite(eaten) || eaten <= 0 || eaten > total) return null
+  return eaten / total * cookedServings || null
+}
+
 /** Записывает съеденные порции в дневник: КБЖУ на порцию × порции, состав — ингредиенты. */
-export async function logRecipe(r: Recipe, portions: number): Promise<Meal> {
+export async function logRecipe(r: Recipe, portions: number, eatenGrams?: number): Promise<Meal> {
+  if (!(r.servings > 0 && portions > 0 && Number.isFinite(portions)) ||
+      (eatenGrams != null && (!Number.isFinite(eatenGrams) || eatenGrams <= 0))) throw new Error('Проверь количество порций')
+  const serving = eatenGrams != null ? `${amount(eatenGrams)} г` : `${amount(portions)} порц.`
   const s = await getSettings()
   const f = portions / r.servings
   const n = r.nutrition
   const meal: Meal = {
     id: uid(), date: iso(new Date()), time: nowTime(),
-    name: portions === 1 ? r.title : `${r.title} ×${formatAmount(portions, 'шт')}`,
-    calories: Math.round(n.calories * portions), protein: Math.round(n.protein * portions * 10) / 10,
-    fat: Math.round(n.fat * portions * 10) / 10, carbs: Math.round(n.carbs * portions * 10) / 10,
-    aiThoughts: `Из книги рецептов: ${portions} порц. из ${r.servings}.`, reasoning: '', confidenceScore: 8,
+    name: r.title,
+    calories: n.calories * portions, protein: n.protein * portions,
+    fat: n.fat * portions, carbs: n.carbs * portions,
+    aiThoughts: `Из книги рецептов · ${serving}` + (n.incomplete ? ' ' + MISSING_MACROS : ''), reasoning: '', confidenceScore: 0,
     healthScore: null, healthNote: null, dailyGoalSnapshot: effectiveCalories(s), createdAt: Date.now(),
     items: r.ingredients.filter((i) => (i.calories ?? 0) > 0 || (i.grams ?? 0) > 0).map((i) => ({
-      name: i.name, weightG: Math.round((i.grams ?? 0) * f), calories: Math.round((i.calories ?? 0) * f),
-      protein: 0, fat: 0, carbs: 0, breakdown: ingredientAmount(i, f)
+      name: i.name, weightG: (i.grams ?? 0) * f, calories: (i.calories ?? 0) * f,
+      calorieDensity: i.grams && i.grams > 0 ? (i.calories ?? 0) * 100 / i.grams : 0,
+      portionBasis: i.note || 'По рецепту',
+      protein: (i.protein ?? 0) * f, fat: (i.fat ?? 0) * f, carbs: (i.carbs ?? 0) * f,
+      breakdown: [ingredientAmount(i, f), i.calories == null && MISSING_ENERGY,
+        (i.protein == null || i.fat == null || i.carbs == null) && MISSING_MACROS].filter(Boolean).join(' ')
     })),
     photoIds: r.cover?.startsWith('photo:') ? [r.cover.slice(6)] : []
   }
-  await putMeal(meal)
-  await putRecipe({ ...r, cookedCount: r.cookedCount + 1 })
+  const tx = (await db()).transaction(['meals', 'recipes'], 'readwrite')
+  const current = await tx.objectStore('recipes').get(r.id)
+  await tx.objectStore('meals').put(meal)
+  if (current) await tx.objectStore('recipes').put({ ...current, cookedCount: current.cookedCount + 1 })
+  await tx.done
+  notifyChanged()
   return meal
 }
 

@@ -7,6 +7,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
+import androidx.room.withTransaction
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.Serializable
@@ -39,14 +40,18 @@ data class RecipeIngredient(
     val calories: Double? = null,
     val emoji: String = "🥄",
     val group: String = "",
-    val note: String = ""
+    val note: String = "",
+    /** БЖУ ингредиента на весь рецепт. В старых рецептах известна только калорийность. */
+    val protein: Double? = null,
+    val fat: Double? = null,
+    val carbs: Double? = null
 )
 
 @Serializable
 data class RecipeStep(val text: String, val minutes: Double? = null)
 
 @Serializable
-data class RecipeNutrition(val calories: Double = 0.0, val protein: Double = 0.0, val fat: Double = 0.0, val carbs: Double = 0.0)
+data class RecipeNutrition(val calories: Double = 0.0, val protein: Double = 0.0, val fat: Double = 0.0, val carbs: Double = 0.0, val incomplete: Boolean = false)
 
 @Serializable
 data class RecipeSource(val kind: String = "text", val url: String = "", val author: String = "")
@@ -127,44 +132,67 @@ class RecipeRepository(private val db: NutriLensDatabase) {
     }
 
     /** Съеденные порции — в дневник: КБЖУ на порцию × порции, состав — ингредиенты. */
-    suspend fun logToDiary(r: Recipe, portions: Double): MealEntity {
+    suspend fun logToDiary(r: Recipe, portions: Double, eatenGrams: Double? = null): MealEntity {
+        require(r.servings > 0 && portions.isFinite() && portions > 0)
+        require(eatenGrams == null || (eatenGrams.isFinite() && eatenGrams > 0))
         val settings = SettingsRepository(db.settingsDao()).get()
         val f = portions / r.servings
         val n = r.nutrition
+        val serving = if (eatenGrams != null) "${portionNumber(eatenGrams)} г"
+            else "${portionNumber(portions)} порц."
         val meal = MealEntity(
             id = UUID.randomUUID().toString(),
             date = LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE),
             time = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm")),
-            name = if (portions == 1.0) r.title else "${r.title} ×${RecipeFormat.amount(portions, "шт")}",
-            calories = (n.calories * portions).roundToInt().toDouble(),
-            protein = round1(n.protein * portions),
-            fat = round1(n.fat * portions),
-            carbs = round1(n.carbs * portions),
-            aiThoughts = "Из книги рецептов: ${RecipeFormat.amount(portions, "шт")} порц. из ${r.servings}.",
-            confidenceScore = 8.0,
+            name = r.title,
+            calories = n.calories * portions,
+            protein = n.protein * portions,
+            fat = n.fat * portions,
+            carbs = n.carbs * portions,
+            aiThoughts = "Из книги рецептов · $serving" + if (n.incomplete) " $MISSING_MACROS" else "",
+            confidenceScore = 0.0,
             dailyGoalSnapshot = settings.effectiveDailyGoal
         )
-        db.mealDao().insertMeal(meal)
-        db.mealDao().insertItems(
-            r.ingredients.filter { (it.calories ?: 0.0) > 0 || (it.grams ?: 0.0) > 0 }.map {
-                MealItemEntity(
-                    id = UUID.randomUUID().toString(), mealId = meal.id, name = it.name,
-                    weightG = ((it.grams ?: 0.0) * f).roundToInt().toDouble(),
-                    calories = ((it.calories ?: 0.0) * f).roundToInt().toDouble(),
-                    protein = 0.0, fat = 0.0, carbs = 0.0,
-                    breakdown = RecipeFormat.ingredientAmount(it, f)
-                )
+        val items = r.ingredients.filter { (it.calories ?: 0.0) > 0 || (it.grams ?: 0.0) > 0 }.map {
+            val mass = it.grams ?: 0.0
+            val kcal = it.calories ?: 0.0
+            MealItemEntity(
+                id = UUID.randomUUID().toString(), mealId = meal.id, name = it.name,
+                weightG = mass * f,
+                calorieDensity = if (mass > 0.0) kcal * 100 / mass else 0.0,
+                portionBasis = it.note.ifBlank { "По рецепту" },
+                calories = kcal * f,
+                protein = (it.protein ?: 0.0) * f,
+                fat = (it.fat ?: 0.0) * f,
+                carbs = (it.carbs ?: 0.0) * f,
+                breakdown = listOfNotNull(
+                    RecipeFormat.ingredientAmount(it, f),
+                    MISSING_ENERGY.takeIf { _ -> it.calories == null },
+                    MISSING_MACROS.takeIf { _ -> it.protein == null || it.fat == null || it.carbs == null }
+                ).joinToString(" ")
+            )
+        }
+        db.withTransaction {
+            db.mealDao().addWithRelated(meal, emptyList(), items)
+            get(r.id)?.let { current ->
+                val updated = current.copy(cookedCount = current.cookedCount + 1)
+                dao.upsert(RecipeEntity(updated.id, recipeJson.encodeToString(updated), updated.createdAt, updated.favorite))
             }
-        )
-        put(r.copy(cookedCount = r.cookedCount + 1))
+        }
+        DataEvents.notifyChanged()
         return meal
     }
 
-    private fun round1(v: Double) = (v * 10).roundToInt() / 10.0
 }
 
 /** Красивые количества: 1½, 0,3, 250 — как в веб-версии. */
 object RecipeFormat {
+    /** Масса всего готового блюда относится к фактически приготовленному числу порций. */
+    fun portionsForWeight(cookedServings: Int, total: Double, eaten: Double): Double? {
+        if (cookedServings <= 0 || !total.isFinite() || !eaten.isFinite() || eaten <= 0 || eaten > total) return null
+        return (eaten / total * cookedServings).takeIf { it > 0 }
+    }
+
     private val fractions = listOf(0.25 to "¼", 0.33 to "⅓", 0.5 to "½", 0.67 to "⅔", 0.75 to "¾")
     private val countable = Regex("^(шт|зубч|ст\\. ?л|ч\\. ?л|стак|пуч|щеп|лист|ломт|банк|упак)", RegexOption.IGNORE_CASE)
 

@@ -25,15 +25,24 @@ const dayMonth = (d: string) => `${Number(d.slice(8, 10))} ${M_GEN[Number(d.slic
 export async function loadPlanInput(s?: Settings, target?: number): Promise<PlanInput | null> {
   s ??= await getSettings()
   if (target == null && !fatGoalOn(s)) return null
-  const w = await latestWeight()
-  if (!w) return null
   const today = iso(new Date())
-  const meals = await mealsBetween(addIsoDays(today, -PLAN.windowDays), addIsoDays(today, -1))
-  const byDay = new Map<string, number>()
-  meals.forEach((m) => byDay.set(m.date, (byDay.get(m.date) ?? 0) + m.calories))
-  // Вес и процент жира — по трендам (3.28): одно взвешивание или одна лента не двигают сухую массу.
-  const recent = await weightsBetween(addIsoDays(today, -90), today)
-  const weightTrend = trendSeries(recent.map((x) => ({ date: x.date, value: x.weight }))).at(-1)?.value ?? w.weight
+  const resumed = target == null ? s.program?.resumedAt : null
+  const since = (days: number) => {
+    const start = addIsoDays(today, -days)
+    return resumed && resumed > start ? resumed : start
+  }
+  const meals = await mealsBetween(since(PLAN.windowDays), addIsoDays(today, -1))
+  const byDay = new Map<string, { kcal: number; goal?: number | null }>()
+  for (const m of meals) {
+    const day = byDay.get(m.date) ?? { kcal: 0 }
+    day.kcal += m.calories
+    day.goal ??= m.dailyGoalSnapshot
+    byDay.set(m.date, day)
+  }
+  const recent = (await weightsBetween(since(90), today)).filter(w => w.weight >= 30 && w.weight <= 300)
+  const weightTrend = trendSeries(recent.map((x) => ({ date: x.date, value: x.weight }))).at(-1)?.value
+    ?? (await latestWeight())?.weight
+  if (!weightTrend || weightTrend < 30 || weightTrend > 300) return null
   const steps = s.stepsEnabled
     ? (await activityBetween(addIsoDays(today, -14), addIsoDays(today, -1))).map((a) => a.steps ?? 0)
     : []
@@ -41,16 +50,17 @@ export async function loadPlanInput(s?: Settings, target?: number): Promise<Plan
   return {
     female: bodyProfile(s).female ?? false,
     weight: Math.round(weightTrend * 10) / 10,
-    weights: await weightsBetween(addIsoDays(today, -(PLAN.windowDays - 1)), today),
-    days: [...byDay].map(([date, kcal]) => ({ date, kcal })),
+    weights: recent.filter(w => w.date >= since(PLAN.windowDays)),
+    days: [...byDay].map(([date, day]) => ({ date, ...day })),
     fatPercent: (await trendFatNow()) ?? null,
     targetFat: target ?? s.targetFatPercent!,
     activity: activityFromSteps(steps) ?? activityFactor(s),
     prev: target != null ? null : s.fatPlan,
     today,
     pace: parsePace(s.fatBurnPace),
-    phaseStart: target != null ? null : phase?.startDate ?? null,
-    tdeeHint: target != null ? null : s.fatPlan?.tdee ?? null
+    phaseStart: target != null ? null : [phase?.startDate, resumed].filter((d): d is string => !!d).sort().at(-1) ?? null,
+    tdeeHint: target != null ? null : s.fatPlan?.tdee ?? null,
+    hintObserved: s.fatPlan?.observed
   }
 }
 
@@ -139,7 +149,7 @@ async function tickBreak(s: Settings): Promise<void> {
   const today = iso(new Date())
   const { program, change } = tickProgram(s.program!, today, await trendFatNow())
   if (!change) return
-  const input = await loadPlanInput(s)
+  const input = await loadPlanInput({ ...s, program })
   const fresh = input ? computePlan({ ...input, prev: null }) : null
   await saveSettings({
     program: { ...program, notice: { title: change.title, text: change.text } },
@@ -209,17 +219,17 @@ export function completeCheckin(ratings: Ratings, prevPlan: FatPlan): Promise<Ch
     const today = input.today
     const last = await lastCheckin()
     const resumed = s.program?.resumedAt
-    const prev = last && (!resumed || last.date >= resumed) ? last : null
-    if (resumed && !prev) {
+    const prev = last && (!input.phaseStart || last.date >= input.phaseStart) ? last : null
+    if (resumed && (!last || last.date < resumed)) {
       if (today < nextAfterResume(resumed, s.checkinWeekday)) return null
       prevPlan = { ...prevPlan, date: resumed }
     }
     const { start } = checkinPeriod(prev?.date ?? prevPlan.date, today)
     const meals = await mealsBetween(start, addIsoDays(today, -1))
-    const byDay = new Map<string, { kcal: number; protein: number }>()
+    const byDay = new Map<string, { kcal: number; protein: number; goal?: number | null }>()
     meals.forEach((m) => {
       const d = byDay.get(m.date) ?? { kcal: 0, protein: 0 }
-      byDay.set(m.date, { kcal: d.kcal + m.calories, protein: d.protein + m.protein })
+      byDay.set(m.date, { kcal: d.kcal + m.calories, protein: d.protein + m.protein, goal: d.goal ?? m.dailyGoalSnapshot })
     })
     const allMs = await measurements()
     const { checkin, plan, breakNote } = buildCheckin({
@@ -230,12 +240,12 @@ export function completeCheckin(ratings: Ratings, prevPlan: FatPlan): Promise<Ch
       activity: await activityBetween(start, addIsoDays(today, -1)),
       stepGoal: s.stepGoal || SCORE.stepGoalDefault,
       // Месяц до начала периода — тренд успевает «разогреться» и не стартует с сырой цифры.
-      weights: await weightsBetween(addIsoDays(start, -30), today),
+      weights: (await weightsBetween(addIsoDays(start, -30), today)).filter(w => (!resumed || w.date >= resumed) && w.weight >= 30 && w.weight <= 300),
       measurements: allMs.map((m) => ({ date: m.date, fatPercent: m.fatPercent })),
       workoutGoal: s.workoutGoal || CHECKIN.workoutGoalDefault,
       prev,
       ratings,
-      phaseStart: s.program?.phases[s.program.currentPhase]?.startDate ?? null,
+      phaseStart: input.phaseStart,
       inBlock: !!s.program && s.program.phases[s.program.currentPhase]?.type === 'block' && !s.program.pausedSince && !s.program.completedDate
     })
     const nextDate = nextCheckinDate(today, s.checkinWeekday)
@@ -254,7 +264,7 @@ export function completeCheckin(ratings: Ratings, prevPlan: FatPlan): Promise<Ch
       today,
       trendFat: fatTrend,
       confirmFat: fatConfirm(fatPoints),
-      flat: checkin.ratePerWeek != null && checkin.ratePerWeek < CHECKIN.flat,
+      flat: checkin.decisionRate != null && checkin.decisionRate < CHECKIN.flat,
       diaryComplete: checkin.diaryDays >= Math.ceil(CHECKIN.diaryDays * checkin.periodDays / 7),
       weight: input.weight
     })
@@ -263,7 +273,7 @@ export function completeCheckin(ratings: Ratings, prevPlan: FatPlan): Promise<Ch
     // правилам чек-ина; в перерыве и удержании калории блока «замораживаются»,
     // а расход уточняется — по нему считаются калории на уровне расхода.
     let stored: FatPlan
-    if (change?.to === 'block') stored = { ...computePlan({ ...input, prev: null }), note: 'Новый блок — свежий дефицит по твоему текущему расходу' }
+    if (change?.to === 'block') stored = { ...computePlan({ ...input, prev: null, phaseStart: today }), note: 'Новый блок — свежий дефицит по твоему текущему расходу' }
     else if (inDeficit(before)) stored = plan
     else stored = { ...s.fatPlan, tdee: plan.tdee, bmr: plan.bmr, observed: plan.observed, actualRate: plan.actualRate, weight: plan.weight, fatPercent: plan.fatPercent, date: today }
     stored = { ...stored, date: today, nextDate }
@@ -352,12 +362,13 @@ export function setPace(key: string): Promise<void> {
   return serial(async () => {
     const pace = parsePace(key)
     if (!pace) return
-    let s = await saveSettings({ fatBurnPace: pace })
+    const s = await saveSettings({ fatBurnPace: pace })
     if (!fatGoalOn(s) || (s.program && !inDeficit(s.program))) return
     const input = await loadPlanInput(s)
     if (!input) return
     const fresh = computePlan({ ...input, prev: null })
-    s = await saveSettings({ fatPlan: { ...fresh, note: `Новый темп — план пересчитан: ${fresh.note.charAt(0).toLowerCase()}${fresh.note.slice(1)}`, nextDate: s.fatPlan?.nextDate ?? fresh.nextDate } })
+    const program = s.program ? retargetProgram(s.program, input.targetFat, input.fatPercent, input.weight, pace) : null
+    await saveSettings({ program, fatPlan: { ...fresh, note: `Новый темп — план пересчитан: ${fresh.note.charAt(0).toLowerCase()}${fresh.note.slice(1)}`, nextDate: s.fatPlan?.nextDate ?? fresh.nextDate } })
   })
 }
 
@@ -376,7 +387,7 @@ export function setProgramPaused(paused: boolean): Promise<void> {
       return
     }
     const program = resumeProgram(s.program, today)
-    const input = await loadPlanInput(s)
+    const input = await loadPlanInput({ ...s, program })
     const plan = input && inDeficit(program) ? computePlan({ ...input, prev: null }) : s.fatPlan
     await saveSettings({
       program,
@@ -391,7 +402,7 @@ export function retarget(target: number): Promise<void> {
     const s = await getSettings()
     const w = await latestWeight()
     const patch: Partial<Settings> = { targetFatPercent: target }
-    if (s.program && w) patch.program = retargetProgram(s.program, target, await trendFatNow(), w.weight)
+    if (s.program && w) patch.program = retargetProgram(s.program, target, await trendFatNow(), w.weight, parsePace(s.fatBurnPace))
     await saveSettings(patch)
   })
 }

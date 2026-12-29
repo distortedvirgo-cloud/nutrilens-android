@@ -135,6 +135,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.room.withTransaction
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
@@ -148,6 +149,15 @@ import com.nutrilens.app.data.FavoriteRepository
 import com.nutrilens.app.data.MealEntity
 import com.nutrilens.app.data.MealItemEntity
 import com.nutrilens.app.data.MealRepository
+import com.nutrilens.app.data.MealPortion
+import com.nutrilens.app.data.CHECK_ESTIMATE
+import com.nutrilens.app.data.MANUAL_NUTRITION
+import com.nutrilens.app.data.MISSING_MACROS
+import com.nutrilens.app.data.EDITED_PORTION
+import com.nutrilens.app.data.energyConflict
+import com.nutrilens.app.data.knowsEnergy
+import com.nutrilens.app.data.portionNumber
+import com.nutrilens.app.data.parsePortionNumber
 import com.nutrilens.app.data.MealWithImages
 import com.nutrilens.app.data.NutriLensDatabase
 import com.nutrilens.app.data.RefinementJobEntity
@@ -468,10 +478,26 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun updateMeal(updated: MealEntity) {
+    internal fun updateMeal(original: MealPortion, updated: MealPortion, snackbar: SnackbarHostState) {
+        if (updated == original) return
         viewModelScope.launch {
-            mealRepository.updateMeal(updated)
-            notifyMealChanged()
+            val saved = database.withTransaction {
+                val dao = database.mealDao()
+                val id = original.meal.id
+                if (dao.mealById(id) != original.meal || dao.itemsByMeal(id) != original.items) {
+                    return@withTransaction false
+                }
+                dao.updateMeal(updated.meal)
+                if (updated.items != original.items) dao.insertItems(updated.items)
+                // Запрос, ожидающий сети, был отправлен для предыдущей версии порции.
+                val jobs = database.refinementJobDao()
+                jobs.active().filter { it.mealId == id }.forEach {
+                    jobs.setStatus(it.id, "FAILED", "Блюдо изменено вручную. Отправьте уточнение ещё раз, если оно актуально.")
+                }
+                true
+            }
+            if (saved) notifyMealChanged()
+            else snackbar.showSnackbar("Запись уже изменилась. Откройте блюдо заново.")
         }
     }
 
@@ -541,9 +567,8 @@ fun DashboardScreen(
     ObserveCurrentDay { viewModel.onDayChanged(it, initialDate) }
 
     var detailsMealId by remember { mutableStateOf<String?>(null) }
-    var detailItems by remember { mutableStateOf<List<MealItemEntity>>(emptyList()) }
     var deleteTarget by remember { mutableStateOf<MealWithImages?>(null) }
-    var editTarget by remember { mutableStateOf<MealWithImages?>(null) }
+    var editTarget by remember { mutableStateOf<MealPortion?>(null) }
     var correctTarget by remember { mutableStateOf<MealWithImages?>(null) }
     var showWeightDialog by remember { mutableStateOf(false) }
     var retryNoteTarget by remember { mutableStateOf<AnalysisJobEntity?>(null) }
@@ -555,8 +580,11 @@ fun DashboardScreen(
     // запись в БД, цифры в открытом диалоге обновятся сами, без переоткрытия.
     val detailsMeal = detailsMealId?.let { id -> meals.firstOrNull { it.meal.id == id } }
     val refiningMealIds = refiningJobs.map { it.mealId }.toSet()
-    LaunchedEffect(detailsMeal?.meal?.id, detailsMeal?.meal?.calories) {
-        detailsMeal?.let { detailItems = viewModel.itemsForMeal(it.meal.id) }
+    val detailItems by produceState<List<MealItemEntity>?>(
+        null, detailsMeal?.meal, detailsMeal?.meal?.id?.let { it in refiningMealIds }
+    ) {
+        value = null
+        detailsMeal?.let { value = viewModel.itemsForMeal(it.meal.id) }
     }
 
     // Первое появление экрана — «лесенкой»; при прокрутке назад карточки
@@ -829,7 +857,7 @@ fun DashboardScreen(
     detailsMeal?.let { meal ->
         MealDetailsDialog(
             meal = meal,
-            items = detailItems,
+            items = detailItems.orEmpty(),
             refining = meal.meal.id in refiningMealIds,
             isFavorite = isFavorite(meal.meal),
             onFavorite = { viewModel.addFavorite(meal.meal) },
@@ -839,8 +867,10 @@ fun DashboardScreen(
             },
             onClose = { detailsMealId = null },
             onEdit = {
-                editTarget = meal
-                detailsMealId = null
+                detailItems?.let { items ->
+                    editTarget = MealPortion(meal.meal, items)
+                    detailsMealId = null
+                }
             },
             onCorrect = {
                 correctTarget = meal
@@ -869,11 +899,11 @@ fun DashboardScreen(
         )
     }
 
-    editTarget?.let { meal ->
+    editTarget?.let { original ->
         MealEditDialog(
-            meal = meal.meal,
+            original = original,
             onSave = { updated ->
-                viewModel.updateMeal(updated)
+                viewModel.updateMeal(original, updated, snackbarHostState)
                 editTarget = null
             },
             onDismiss = { editTarget = null }
@@ -1694,17 +1724,37 @@ private fun MealDetailsDialog(
                 )
             }
             Spacer(Modifier.height(16.dp))
+            fun macroValue(value: Double) = if (value == 0.0 && MISSING_MACROS in m.aiThoughts) "—" else value.roundToInt().toString()
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 TonalTile("${m.calories.roundToInt()}", "ккал", MaterialTheme.colorScheme.primary, Modifier.weight(1.2f))
-                TonalTile("${m.protein.roundToInt()}", "белки", palette.protein, Modifier.weight(1f))
-                TonalTile("${m.fat.roundToInt()}", "жиры", palette.fat, Modifier.weight(1f))
-                TonalTile("${m.carbs.roundToInt()}", "углев.", palette.carbs, Modifier.weight(1f))
+                TonalTile(macroValue(m.protein), "белки", palette.protein, Modifier.weight(1f))
+                TonalTile(macroValue(m.fat), "жиры", palette.fat, Modifier.weight(1f))
+                TonalTile(macroValue(m.carbs), "углев.", palette.carbs, Modifier.weight(1f))
             }
+            val manual = MANUAL_NUTRITION in m.aiThoughts
+            val warning = m.aiThoughts.takeIf { it.startsWith(CHECK_ESTIMATE) }?.substringBefore("\n\n")
+            val caption = when {
+                warning != null -> warning
+                m.energyConflict -> "Проверьте оценку. Калории заметно расходятся с БЖУ."
+                manual -> MANUAL_NUTRITION
+                MISSING_MACROS in m.aiThoughts -> MISSING_MACROS
+                m.confidenceScore in 1.0..5.0 -> "Оценка приблизительная. Уточните вес порции или состав блюда."
+                else -> null
+            }
+            if (caption != null) {
+                Spacer(Modifier.height(8.dp))
+                Text(caption, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Spacer(Modifier.height(12.dp))
+            SoftButton("Порция и КБЖУ", onEdit, Modifier.fillMaxWidth())
             Spacer(Modifier.height(12.dp))
             MealHealthSection(score = healthScoreOf(m), note = m.healthNote)
             if (items.isNotEmpty()) {
                 Spacer(Modifier.height(20.dp))
-                SectionTitle("Продукты")
+                val portion = MealPortion(m, items)
+                val title = if (portion.fromRecipe) "Готовая порция" else "Продукты"
+                SectionTitle(portion.grams?.let { "$title · ${portionNumber(it)} г" } ?: "Продукты")
+                if (manual) Text("КБЖУ указаны для всего блюда.", style = MaterialTheme.typography.bodySmall)
                 items.forEachIndexed { i, item ->
                     if (i > 0) Hairline(Modifier.padding(vertical = 10.dp))
                     Row(verticalAlignment = Alignment.Top) {
@@ -1715,7 +1765,7 @@ private fun MealDetailsDialog(
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
-                            if (item.breakdown.isNotBlank()) {
+                            if (!manual && item.breakdown.isNotBlank()) {
                                 Text(
                                     text = item.breakdown,
                                     style = MaterialTheme.typography.bodySmall,
@@ -1725,13 +1775,13 @@ private fun MealDetailsDialog(
                         }
                         Spacer(Modifier.width(12.dp))
                         Column(horizontalAlignment = Alignment.End) {
-                            Text(
+                            if (!manual && item.knowsEnergy) Text(
                                 text = "${item.calories.roundToInt()} ккал",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
-                            Text(
-                                text = "${item.weightG.roundToInt()} г",
+                            if (item.weightG > 0) Text(
+                                text = "${portionNumber(item.weightG)} г",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1739,18 +1789,18 @@ private fun MealDetailsDialog(
                     }
                 }
             }
-            if (m.aiThoughts.isNotBlank()) {
+            val notes = m.aiThoughts.removePrefix(warning.orEmpty()).trim()
+            if (notes.isNotBlank() && !manual && notes != caption && EDITED_PORTION !in notes) {
                 Spacer(Modifier.height(20.dp))
-                SectionTitle("Мысли ИИ")
+                SectionTitle("О расчёте")
                 Text(
-                    text = m.aiThoughts,
+                    text = notes,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
             Spacer(Modifier.height(24.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                SoftButton(text = "Изменить", onClick = onEdit, modifier = Modifier.weight(1f))
                 when {
                     canCorrect -> GlowButton(
                         text = "Поправить",
@@ -1822,73 +1872,106 @@ private fun MealCorrectionDialog(
 
 // ---------- Диалог правки приёма пищи ----------
 
+private enum class PortionMode { PERCENT, WEIGHT, MANUAL }
+
 @Composable
 private fun MealEditDialog(
-    meal: MealEntity,
-    onSave: (MealEntity) -> Unit,
+    original: MealPortion,
+    onSave: (MealPortion) -> Unit,
     onDismiss: () -> Unit
 ) {
-    fun fmt(value: Double): String =
-        if (value % 1.0 == 0.0) value.toLong().toString() else value.toString()
-
-    var name by remember(meal.id) { mutableStateOf(meal.name) }
-    var calories by remember(meal.id) { mutableStateOf(fmt(meal.calories)) }
-    var protein by remember(meal.id) { mutableStateOf(fmt(meal.protein)) }
-    var fat by remember(meal.id) { mutableStateOf(fmt(meal.fat)) }
-    var carbs by remember(meal.id) { mutableStateOf(fmt(meal.carbs)) }
-
-    fun nutrient(text: String) = text.trim().replace(',', '.').toDoubleOrNull()
-        ?.takeIf { it.isFinite() && it >= 0.0 }
-    val caloriesValue = nutrient(calories)
-    val proteinValue = nutrient(protein)
-    val fatValue = nutrient(fat)
-    val carbsValue = nutrient(carbs)
-    val canSave = name.isNotBlank() && caloriesValue != null &&
-        proteinValue != null && fatValue != null && carbsValue != null
+    val meal = original.meal
+    val grams = original.grams
+    var mode by remember { mutableStateOf(PortionMode.PERCENT) }
+    var name by remember { mutableStateOf(meal.name) }
+    var percent by remember { mutableStateOf("100") }
+    var weight by remember { mutableStateOf(grams?.let(::portionNumber).orEmpty()) }
+    var calories by remember { mutableStateOf(portionNumber(meal.calories)) }
+    var protein by remember { mutableStateOf(portionNumber(meal.protein)) }
+    var fat by remember { mutableStateOf(portionNumber(meal.fat)) }
+    var carbs by remember { mutableStateOf(portionNumber(meal.carbs)) }
+    // Сохраняем точные исходные числа, если пользователь не трогал поле.
+    fun value(text: String, before: Double) =
+        if (text == portionNumber(before)) before else parsePortionNumber(text)
+    val preview = when (mode) {
+        PortionMode.PERCENT -> parsePortionNumber(percent)?.let { original.scaled(it / 100) }
+        PortionMode.WEIGHT -> grams?.let { value(weight, it) }?.let(original::byWeight)
+        PortionMode.MANUAL -> {
+            val kcal = value(calories, meal.calories)
+            val p = value(protein, meal.protein)
+            val f = value(fat, meal.fat)
+            val c = value(carbs, meal.carbs)
+            if (kcal != null && p != null && f != null && c != null) original.manual(kcal, p, f, c) else null
+        }
+    }
 
     NutriDialog(
         onDismiss = onDismiss,
-        title = "Изменить запись",
+        title = "Порция и КБЖУ",
         confirmText = "Сохранить",
-        confirmEnabled = canSave,
+        confirmEnabled = name.isNotBlank() && preview != null,
         onConfirm = {
-            if (caloriesValue != null && proteinValue != null &&
-                fatValue != null && carbsValue != null
-            ) {
-                onSave(
-                    meal.copy(
-                        name = name.trim(),
-                        calories = caloriesValue,
-                        protein = proteinValue,
-                        fat = fatValue,
-                        carbs = carbsValue
-                    )
-                )
-            }
+            if (preview != null) onSave(preview.copy(meal = preview.meal.copy(name = name.trim())))
         }
     ) {
         val decimal = KeyboardOptions(keyboardType = KeyboardType.Decimal)
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            NutriTextField(
-                value = name,
-                onValueChange = { name = it },
-                label = "Название",
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            NutriTextField(name, { name = it }, Modifier.fillMaxWidth(), label = "Название", singleLine = true)
+            SegmentedSwitcher(
+                options = buildList {
+                    add(PortionMode.PERCENT to "Доля")
+                    if (grams != null) add(PortionMode.WEIGHT to "Вес")
+                    add(PortionMode.MANUAL to "Вручную")
+                },
+                selected = mode, onSelect = { mode = it }, modifier = Modifier.fillMaxWidth()
             )
-            NutriTextField(
-                value = calories,
-                onValueChange = { calories = it },
-                label = "Калории",
-                suffix = "ккал",
-                singleLine = true,
-                keyboardOptions = decimal,
-                modifier = Modifier.fillMaxWidth()
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                NutriTextField(protein, { protein = it }, Modifier.weight(1f), label = "Белки", suffix = "г", singleLine = true, keyboardOptions = decimal)
-                NutriTextField(fat, { fat = it }, Modifier.weight(1f), label = "Жиры", suffix = "г", singleLine = true, keyboardOptions = decimal)
-                NutriTextField(carbs, { carbs = it }, Modifier.weight(1f), label = "Углев.", suffix = "г", singleLine = true, keyboardOptions = decimal)
+            if (mode == PortionMode.MANUAL) {
+                NutriTextField(calories, { calories = it }, Modifier.fillMaxWidth(), label = "Калории",
+                    suffix = "ккал", singleLine = true, keyboardOptions = decimal)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    NutriTextField(protein, { protein = it }, Modifier.weight(1f), label = "Белки", suffix = "г", singleLine = true, keyboardOptions = decimal)
+                    NutriTextField(fat, { fat = it }, Modifier.weight(1f), label = "Жиры", suffix = "г", singleLine = true, keyboardOptions = decimal)
+                    NutriTextField(carbs, { carbs = it }, Modifier.weight(1f), label = "Углев.", suffix = "г", singleLine = true, keyboardOptions = decimal)
+                }
+                if (original.items.isNotEmpty()) {
+                    Text("При изменении КБЖУ останутся общие значения для блюда, названия и вес продуктов.",
+                        style = MaterialTheme.typography.bodySmall)
+                }
+            } else {
+                if (mode == PortionMode.PERCENT) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(50, 75, 100).forEach { preset ->
+                            NutriChip("$preset %", { percent = preset.toString() }, Modifier.weight(1f),
+                                selected = parsePortionNumber(percent) == preset.toDouble())
+                        }
+                    }
+                    NutriTextField(percent, { percent = it }, Modifier.fillMaxWidth(),
+                        label = "Доля от текущей порции", suffix = "%", singleLine = true, keyboardOptions = decimal)
+                } else if (grams != null) {
+                    NutriTextField(weight, { weight = it }, Modifier.fillMaxWidth(),
+                        label = "Съедено", suffix = "г", singleLine = true, keyboardOptions = decimal,
+                        supportingText = if (original.fromRecipe) "Вес готовой порции ${portionNumber(grams)} г" else "Сейчас по сумме продуктов ${portionNumber(grams)} г")
+                }
+                Text("Все продукты и КБЖУ изменятся пропорционально.", style = MaterialTheme.typography.bodySmall)
+            }
+            if (preview != null) {
+                val m = preview.meal
+                val shownWeight = preview.grams?.let { " · ${portionNumber(it)} г" }.orEmpty()
+                Text("${portionNumber(m.calories)} ккал$shownWeight", style = MaterialTheme.typography.titleLarge)
+                if (MISSING_MACROS in m.aiThoughts) {
+                    Text(MISSING_MACROS, style = MaterialTheme.typography.bodyMedium)
+                } else {
+                    Text("Б ${portionNumber(m.protein)} г   Ж ${portionNumber(m.fat)} г   У ${portionNumber(m.carbs)} г",
+                        style = MaterialTheme.typography.bodyMedium)
+                }
+                if (m.energyConflict) {
+                    Text("Проверьте КБЖУ. По белкам, жирам и углеводам получается около " +
+                        "${(4 * m.protein + 9 * m.fat + 4 * m.carbs).roundToInt()} ккал.",
+                        color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            } else {
+                Text(if (mode == PortionMode.MANUAL) "Проверьте значения КБЖУ" else "Введите число больше нуля",
+                    color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }
         }
     }

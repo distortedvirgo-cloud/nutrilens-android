@@ -1,7 +1,7 @@
 // Тренд веса и недельный чек-ин режима «Сжигание жира». Чистый модуль, как
 // fatplan.ts: без IndexedDB, React и «сейчас» — всё приходит во входе, поэтому
 // правила легко проверить скриптом. Пороги — в CHECKIN, чтобы тюнить в одном месте.
-import { type FatPlan, type PlanInput, PLAN, addIsoDays, computePlan, daysBetween, macrosFor, phaseRate, planFloor, plural } from './fatplan'
+import { type FatPlan, type PlanInput, PLAN, addIsoDays, caloriesOnPlan, hasEnoughFood, computePlan, daysBetween, macrosFor, phaseRate, planFloor, plural } from './fatplan'
 import { type DayActivity, SCORE, averageScore, gradeDay } from './dayscore'
 
 export const CHECKIN = {
@@ -9,9 +9,9 @@ export const CHECKIN = {
   alpha: 0.25,
   /** Не чаще одного чек-ина за 5 дней — иначе неделя не успевает набраться. */
   minGapDays: 5,
-  /** Период чек-ина, дней: обычно неделя; пропустил — до двух. */
+  /** Период чек-ина, дней: обычно неделя; пропустил — до трёх. */
   minPeriod: 7,
-  maxPeriod: 14,
+  maxPeriod: 21,
   /** Темп по тренду считаем, только если тренд растянут хотя бы на 4 дня. */
   minRateDays: 4,
   /** «Дневник полный»: 5 записанных дней из 7. */
@@ -210,7 +210,7 @@ export interface CheckinInput {
   /** Вход планировщика (вес, взвешивания, дневник за окно, замер…); prev — план до чек-ина. */
   plan: PlanInput & { prev: FatPlan }
   /** Еда по дням: калории и белок (хватает дней периода). */
-  days: { date: string; kcal: number; protein: number }[]
+  days: { date: string; kcal: number; protein: number; goal?: number | null }[]
   /** Даты отмеченных силовых. */
   workouts: string[]
   /** Шаги и сон по дням (3.23); нет записи за день — день оценивается по правилу 3.22. */
@@ -234,7 +234,7 @@ const macros = (p: PlanMacros): PlanMacros => ({ calories: p.calories, protein: 
 const f1 = (v: number) => v.toFixed(1).replace('.', ',')
 const dn = (n: number) => `${n} ${plural(n, 'день', 'дня', 'дней')}`
 
-/** Период чек-ина: с прошлого чек-ина (или старта плана), но от 7 до 14 дней. */
+/** Период чек-ина: с прошлого чек-ина (или старта плана), но от 7 до 21 дня. */
 export function checkinPeriod(anchor: string | null, today: string): { start: string; days: number } {
   const since = anchor ? daysBetween(anchor, today) : CHECKIN.minPeriod
   const days = Math.min(CHECKIN.maxPeriod, Math.max(CHECKIN.minPeriod, since))
@@ -249,23 +249,25 @@ export function buildCheckin(input: CheckinInput): CheckinResult {
   const scale = n / 7
   const diaryNeed = Math.ceil(CHECKIN.diaryDays * scale)
   const proteinNeed = Math.ceil(CHECKIN.proteinDays * scale)
-  const workoutNeed = Math.max(1, Math.round(input.workoutGoal * scale))
+  const workoutNeed = Math.max(1, Math.ceil(input.workoutGoal * scale))
   const inPeriod = (d: string) => d >= start && d < today
 
   // 1. Дневник: записанные дни, «хорошие» дни, дни с белком.
   const period = input.days.filter((d) => inPeriod(d.date))
-  const diaryDays = period.filter((d) => d.kcal >= PLAN.minDayKcal).length
+  const logged = period.filter(d => hasEnoughFood(d.kcal, d.goal || prevPlan.calories))
+  const diaryDays = logged.length
+  const tested = caloriesOnPlan(logged.filter(d => !input.phaseStart || d.date >= input.phaseStart), prevPlan.calories, diaryNeed)
   const proteinOk = (d: { protein: number }) => d.protein >= prevPlan.protein * CHECKIN.proteinShare
-  const proteinDays = period.filter((d) => d.kcal >= PLAN.minDayKcal && proteinOk(d)).length
+  const proteinDays = logged.filter(proteinOk).length
   // Хорошие дни — по оценке дня; день без записи шагов/сна — по старому правилу (внутри gradeDay).
   const workoutSet = new Set(input.workouts.filter(inPeriod))
   const actBy = new Map((input.activity ?? []).filter((a) => inPeriod(a.date)).map((a) => [a.date, a]))
-  const foodBy = new Map(period.map((d) => [d.date, d]))
+  const foodBy = new Map(logged.map((d) => [d.date, d]))
   const targets = { calories: prevPlan.calories, protein: prevPlan.protein, stepGoal: input.stepGoal ?? SCORE.stepGoalDefault }
   const grades = Array.from({ length: n }, (_, i) => {
     const date = addIsoDays(start, i)
     const f = foodBy.get(date)
-    return gradeDay({ kcal: f?.kcal ?? 0, protein: f?.protein ?? 0, workout: workoutSet.has(date) }, actBy.get(date) ?? null, targets)
+    return gradeDay({ kcal: f?.kcal ?? 0, protein: f?.protein ?? 0, workout: workoutSet.has(date) }, actBy.get(date) ?? null, { ...targets, calories: f?.goal || targets.calories })
   })
   const goodDays = grades.filter((g) => g.good).length
   // Средний балл — только если в периоде есть дни с записью активности: у недели
@@ -279,10 +281,7 @@ export function buildCheckin(input: CheckinInput): CheckinResult {
   const trendNow = trendAt(series, today)
   const ch = trendChange(series, start, today)
   const rate = ch?.pctPerWeek ?? null
-  const flat = rate != null && rate < CHECKIN.flat
   const fast = rate != null && rate > CHECKIN.fast
-  // Неделя с неполным дневником счётчик «стоит» не сбрасывает и не растит: по ней вывода нет.
-  const flatWeeks = !flat ? 0 : (prev?.flatWeeks ?? 0) + (diaryComplete ? 1 : 0)
 
   // 3. Процент жира: изменение между двумя последними замерами.
   const ms = [...input.measurements].sort((a, b) => a.date.localeCompare(b.date))
@@ -310,6 +309,9 @@ export function buildCheckin(input: CheckinInput): CheckinResult {
   const phaseDays = input.phaseStart ? daysBetween(input.phaseStart, today) : null
   const early = !!input.inBlock && phaseDays != null && phaseDays < PLAN.earlyPhaseDays
   const decisionRate = early ? null : phaseRate({ ...input.plan, phaseStart: input.phaseStart ?? null }) ?? rate
+  const canReduce = tested && base.actualRate != null
+  const flat = canReduce && decisionRate != null && decisionRate < CHECKIN.flat
+  const flatWeeks = flat ? (prev?.flatWeeks ?? 0) + 1 : 0
   const samePhase = !!prev && !prev.phaseTitle
   const prevRate = samePhase ? prev?.decisionRate ?? null : null
   const avgRate = decisionRate == null ? null : prevRate != null ? (decisionRate + prevRate) / 2 : decisionRate
@@ -347,6 +349,12 @@ export function buildCheckin(input: CheckinInput): CheckinResult {
     note = 'Взвешиваний пока мало, чтобы увидеть тренд, — план без изменений. Взвешивайся 3–4 раза в неделю, утром.'
   } else if (decisionRate > CHECKIN.fast) {
     boost(CHECKIN.fastKcal, (d) => `Вес уходит быстро (${f1(decisionRate)}% в неделю) — +${d} ккал, чтобы уходил жир, а не мышцы.`)
+  } else if (slow && !tested) {
+    keep = true
+    note = 'Питание за период отличается от плана. Калории не снижаю.'
+  } else if (slow && base.actualRate == null) {
+    keep = true
+    note = 'Для снижения калорий нужно хотя бы 4 взвешивания за 10 дней или дольше.'
   } else if (flat && flatWeeks >= CHECKIN.flatBreakWeeks) {
     breakNote = true
     note = `Вес стоит ${flatWeeks}-ю неделю. Дальше не урезаю: попробуй 1–2 недели поесть на уровне расхода (≈ ${maintenance} ккал) — это даст отдых голове и телу, потом продолжим.`
@@ -364,7 +372,7 @@ export function buildCheckin(input: CheckinInput): CheckinResult {
   let plan: FatPlan
   const nextDate = addIsoDays(today, 7)
   if (keep) {
-    plan = { ...prevPlan, note, date: today, nextDate }
+    plan = { ...base, ...macros(prevPlan), note, date: today, nextDate }
   } else {
     // Шаг — не больше ±150 за раз; пол важнее шага.
     let calories = Math.max(prevPlan.calories - PLAN.maxStep, Math.min(prevPlan.calories + PLAN.maxStep, prevPlan.calories + delta))
@@ -381,7 +389,9 @@ export function buildCheckin(input: CheckinInput): CheckinResult {
         ? `Силовые: ${input.workoutGoal} в неделю. Выбери дни прямо сейчас и отмечай каждую.`
         : fast
           ? 'Ешь весь план и не урезай сверх него — так уходит жир, а не мышцы.'
-          : breakNote
+          : !tested
+            ? 'Сначала проверь текущую цель по калориям и полноту записей за неделю.'
+            : breakNote
             ? `Неделя-другая на ${maintenance} ккал — без вины, это часть плана.`
             : 'Продолжай так же — всё работает.'
 
@@ -399,7 +409,7 @@ export function buildCheckin(input: CheckinInput): CheckinResult {
     diaryDays, goodDays, avgScore, proteinDays, workouts, workoutGoal: workoutNeed,
     signal, signalText, flatWeeks,
     redWeeks,
-    decisionRate: decisionRate == null ? null : Math.round(decisionRate * 100) / 100,
+    decisionRate: !canReduce || decisionRate == null ? null : Math.round(decisionRate * 100) / 100,
     sinceCut: delta < 0 && !keep ? 1 : Math.min(99, sinceCut + 1),
     planBefore: macros(prevPlan),
     planAfter: macros(plan),

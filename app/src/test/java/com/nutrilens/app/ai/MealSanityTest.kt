@@ -40,7 +40,9 @@ class MealSanityTest {
         assertEquals(500.0, finalizeMeal(meal).calories, 0.01)
         val withCalories = meal.copy(items = listOf(AnalyzedItemResult("Суп", calories = 350.0)))
         val fixed = finalizeMeal(withCalories)
-        assertEquals(350.0, fixed.calories, 0.01)
+        // Одна строка без веса и БЖУ не подтверждает полноту состава.
+        assertEquals(500.0, fixed.calories, 0.01)
+        assertTrue(fixed.aiThoughts.contains("Проверьте оценку"))
         assertEquals(30.0, fixed.protein, 0.01)
     }
 
@@ -57,6 +59,8 @@ class MealSanityTest {
         """
         val recipe = RecipeAi.parse(raw, RecipeAi.Input(kind = "text")).first
         assertEquals(500.0, recipe.nutrition.calories, 0.01)
+        val zero = raw.replace("""{"name":"суп"}""", """{"name":"суп","calories":0}""")
+        assertEquals(500.0, RecipeAi.parse(zero, RecipeAi.Input("text")).first.nutrition.calories, 0.01)
     }
 
     @Test
@@ -83,8 +87,9 @@ class MealSanityTest {
         assertTrue(fixed.calories >= 0.0)
         assertEquals(0.0, fixed.protein, 0.0)
         assertEquals(0.0, fixed.fat, 0.0)
-        // Калории были отрицательными → пересчитаны по оставшимся углеводам.
-        assertEquals(40.0, fixed.calories, 0.01)
+        // Одних углеводов недостаточно, неизвестные жиры и белки не равны нулю.
+        assertEquals(0.0, fixed.calories, 0.01)
+        assertTrue(fixed.breakdown.contains("Нет данных о калорийности"))
     }
 
     @Test

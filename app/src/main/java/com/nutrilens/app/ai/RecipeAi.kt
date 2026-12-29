@@ -36,7 +36,6 @@ import java.net.URI
 import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.TimeUnit
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private const val NANO_RECIPE_MODEL = "google/gemini-3.1-flash-lite"
@@ -241,7 +240,7 @@ object RecipeAi {
 
     private const val JSON_SHAPE = """{"is_recipe": true, "reason": "", "title": "", "description": "", "emoji": "🍝", "servings": 2, "total_minutes": 30,
 "difficulty": "easy|medium|hard", "category": "breakfast|lunch|dinner|snack|dessert|drink", "tags": [""],
-"ingredients": [{"name": "", "emoji": "🍅", "amount": 2, "unit": "шт", "grams": 240, "calories": 43, "group": "", "note": ""}],
+"ingredients": [{"name": "", "emoji": "🍅", "amount": 2, "unit": "шт", "grams": 240, "kcal_per_100g": 18, "protein_per_100g": 0.9, "fat_per_100g": 0.2, "carbs_per_100g": 3.9, "group": "", "note": ""}],
 "steps": [{"text": "", "minutes": 5}], "nutrition_per_serving": {"calories": 0, "protein": 0, "fat": 0, "carbs": 0}, "tips": [""], "cover_time_sec": 42}"""
 
     fun prompt(src: Input, hasVideo: Boolean): String = buildList {
@@ -250,8 +249,11 @@ object RecipeAi {
         add("ПРАВИЛА:")
         add("- Пиши по-русски, даже если источник на другом языке. Название — короткое и аппетитное, description — 1–2 предложения о блюде.")
         add("- Ингредиенты: метрические единицы (г, мл, шт, ст. л., ч. л., щепотка). amount — число на ВСЕ порции рецепта; «по вкусу» — amount null, unit «по вкусу».")
-        add("- grams — примерный вес ингредиента на весь рецепт; calories — его ккал на весь рецепт по справочным значениям.")
-        add("- nutrition_per_serving — КБЖУ одной порции: сумма calories ингредиентов / servings, и 4×белки + 9×жиры + 4×углеводы ≈ калории.")
+        add("- servings — целое число порций всего готового блюда из источника. Если выход не указан, верни null, а nutrition_per_serving рассчитай на всё блюдо как на одну порцию.")
+        add("- grams — масса съедобной части ингредиента на весь рецепт в том состоянии, в каком его взвешивали. Не смешивай сухой и варёный, сырой и готовый продукт. Укажи состояние в note. Вода при варке меняет вес блюда, но не его калорийность.")
+        add("- Учитывай только масло и соусы, попавшие в блюдо. Не добавляй масло по умолчанию и не учитывай его дважды в готовом продукте и отдельной строкой. Если точный расход неизвестен, отметь оценку в note.")
+        add("- kcal_per_100g, protein_per_100g, fat_per_100g, carbs_per_100g — ккал и граммы БЖУ на 100 г в том же состоянии, что grams. Приоритет у этикетки и указанных пользователем данных. Не переноси значения на порцию в эти поля. Для неизвестного числа верни null, для подтверждённого нуля — 0.")
+        add("- nutrition_per_serving — КБЖУ одной порции. По каждому показателю умножь значение на 100 г на grams / 100, сложи по ингредиентам и раздели на servings. Сохраняй дробные значения до конца расчёта.")
         add("- emoji ингредиента — ОДИН эмодзи, максимально похожий на продукт: 🍅 помидор, 🧅 лук, 🧄 чеснок, 🥕 морковь, 🥔 картофель, 🫑 перец, 🌶️ острый перец, 🥒 огурец, 🥬 салат/капуста, 🌿 зелень, 🍄 грибы, 🥑 авокадо, 🍋 лимон, 🍎 яблоко, 🍌 банан, 🫐 ягоды, 🥚 яйцо, 🥛 молоко/сливки, 🧀 сыр/творог, 🧈 сливочное масло, 🫒 растительное масло, 🍗 курица, 🥩 мясо, 🥓 бекон, 🐟 рыба, 🦐 морепродукты, 🍚 рис/крупы, 🍝 паста, 🍞 хлеб, 🌾 мука, 🧂 соль/специи, 🍯 мёд, 🍫 шоколад, 🥜 орехи, 💧 вода. Нет точного — ближайший по смыслу.")
         add("- emoji рецепта — одно эмодзи готового блюда.")
         add("- group — подраздел («Тесто», «Соус», «Для подачи»), если в рецепте есть части; иначе пусто. note — уточнение («комнатной температуры»), можно пусто.")
@@ -286,7 +288,7 @@ object RecipeAi {
         putJsonObject("properties") {
             put("is_recipe", buildJsonObject { put("type", "BOOLEAN") })
             listOf("reason", "title", "description", "emoji").forEach { put(it, buildJsonObject { put("type", "STRING") }) }
-            put("servings", buildJsonObject { put("type", "NUMBER") })
+            put("servings", buildJsonObject { put("type", "INTEGER"); put("nullable", true) })
             put("total_minutes", buildJsonObject { put("type", "NUMBER"); put("nullable", true) })
             put("difficulty", buildJsonObject { put("type", "STRING"); putJsonArray("enum") { add("easy"); add("medium"); add("hard") } })
             put("category", buildJsonObject { put("type", "STRING"); putJsonArray("enum") { CATEGORIES.forEach { add(it) } } })
@@ -297,9 +299,9 @@ object RecipeAi {
                     put("type", "OBJECT")
                     putJsonObject("properties") {
                         listOf("name", "unit", "emoji", "group", "note").forEach { put(it, buildJsonObject { put("type", "STRING") }) }
-                        listOf("amount", "grams", "calories").forEach { put(it, buildJsonObject { put("type", "NUMBER"); put("nullable", true) }) }
+                        listOf("amount", "grams", "kcal_per_100g", "protein_per_100g", "fat_per_100g", "carbs_per_100g").forEach { put(it, buildJsonObject { put("type", "NUMBER"); put("nullable", true) }) }
                     }
-                    putJsonArray("propertyOrdering") { listOf("name", "emoji", "amount", "unit", "grams", "calories", "group", "note").forEach { add(it) } }
+                    putJsonArray("propertyOrdering") { listOf("name", "emoji", "amount", "unit", "grams", "kcal_per_100g", "protein_per_100g", "fat_per_100g", "carbs_per_100g", "group", "note").forEach { add(it) } }
                     putJsonArray("required") { add("name"); add("emoji"); add("unit") }
                 }
             }
@@ -316,7 +318,7 @@ object RecipeAi {
             }
             putJsonObject("nutrition_per_serving") {
                 put("type", "OBJECT")
-                putJsonObject("properties") { listOf("calories", "protein", "fat", "carbs").forEach { put(it, buildJsonObject { put("type", "NUMBER") }) } }
+                putJsonObject("properties") { listOf("calories", "protein", "fat", "carbs").forEach { put(it, buildJsonObject { put("type", "NUMBER"); put("nullable", true) }) } }
                 putJsonArray("required") { listOf("calories", "protein", "fat", "carbs").forEach { add(it) } }
             }
             put("tips", buildJsonObject { put("type", "ARRAY"); putJsonObject("items") { put("type", "STRING") } })
@@ -432,10 +434,42 @@ object RecipeAi {
     private fun JsonObject.s(k: String, max: Int = 400) = ((this[k] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.contentOrNull ?: "").trim().take(max)
     private fun JsonObject.n(k: String): Double? = (this[k] as? JsonPrimitive)?.let { p ->
         p.doubleOrNull ?: p.contentOrNull?.replace(',', '.')?.toDoubleOrNull()
-    }?.takeIf { it.isFinite() }
+    }?.takeIf { it.isFinite() && it >= 0.0 }
 
     private val EMOJI = Regex("\\p{So}(?:\\uFE0F|\\u200D\\p{So})*")
     private fun emoji(v: String, fallback: String) = EMOJI.find(v)?.value ?: fallback
+
+    /** Масса и пищевая ценность должны относиться к одному состоянию продукта. */
+    private fun ingredient(x: JsonObject): RecipeIngredient? {
+        val name = x.s("name", 80).ifBlank { return null }
+        val amount = x.n("amount")?.takeIf { it > 0 }
+        val unit = x.s("unit", 20)
+        val grams = x.n("grams") ?: when (unit.lowercase().trimEnd('.')) {
+            "г", "грамм", "грамма", "граммов", "g" -> amount
+            "кг", "kg" -> amount?.times(1000.0)
+            else -> null // Не превращаем миллилитры или штуки в граммы без плотности или веса.
+        }
+        fun scaled(key: String, max: Double): Double? {
+            val per100 = x.n(key)?.takeIf { it <= max } ?: return null
+            return grams?.let { (it * per100 / 100.0).takeIf(Double::isFinite) }
+        }
+        val protein = scaled("protein_per_100g", 100.0)
+        val fat = scaled("fat_per_100g", 100.0)
+        val carbs = scaled("carbs_per_100g", 100.0)
+        val validMass = grams == null || (protein ?: 0.0) + (fat ?: 0.0) + (carbs ?: 0.0) <= grams * 1.02
+        // Поле calories в старом формате уже дано на весь рецепт.
+        val energy = scaled("kcal_per_100g", 900.0) ?: x.n("calories")?.takeIf { grams == null || it <= grams * 9.0 + 0.5 }
+        val macros = if (validMass && protein != null && fat != null && carbs != null) {
+            protein * 4 + fat * 9 + carbs * 4
+        } else null
+        return RecipeIngredient(
+            name = name, amount = amount, unit = unit, grams = grams,
+            // Изолированный ноль может быть заглушкой. Явный ноль с полными БЖУ допустим.
+            calories = energy?.takeIf { it > 0 } ?: macros,
+            protein = protein.takeIf { validMass }, fat = fat.takeIf { validMass }, carbs = carbs.takeIf { validMass },
+            emoji = emoji(x.s("emoji", 16), "🥄"), group = x.s("group", 40), note = x.s("note", 80)
+        )
+    }
 
     fun parse(text: String, src: Input): Pair<Recipe, Double?> {
         val j = runCatching { json.parseToJsonElement(stripJsonFence(text)).jsonObject }.getOrNull()
@@ -444,14 +478,8 @@ object RecipeAi {
             val why = j.s("reason", 160)
             throw RuntimeException("Не нашёл здесь рецепта" + if (why.isNotBlank()) ": $why" else "")
         }
-        val ingredients = (j["ingredients"] as? JsonArray).orEmpty().mapNotNull { el ->
-            val x = el as? JsonObject ?: return@mapNotNull null
-            RecipeIngredient(
-                name = x.s("name", 80), amount = x.n("amount"), unit = x.s("unit", 20),
-                grams = x.n("grams"), calories = x.n("calories"), emoji = emoji(x.s("emoji", 16), "🥄"),
-                group = x.s("group", 40), note = x.s("note", 80)
-            ).takeIf { it.name.isNotBlank() }
-        }
+        val rows = (j["ingredients"] as? JsonArray).orEmpty()
+        val ingredients = rows.mapNotNull { (it as? JsonObject)?.let(::ingredient) }
         val steps = (j["steps"] as? JsonArray).orEmpty().mapNotNull { el ->
             when (el) {
                 is JsonObject -> RecipeStep(el.s("text", 600), el.n("minutes"))
@@ -460,19 +488,29 @@ object RecipeAi {
             }?.takeIf { it.text.isNotBlank() }
         }
         if (ingredients.isEmpty() || steps.isEmpty()) throw RuntimeException("Не получилось собрать рецепт: нет ингредиентов или шагов")
-        val servings = (j.n("servings") ?: 2.0).roundToInt().coerceIn(1, 20)
+        val servingCount = j.n("servings")?.takeIf { it >= 1 && it <= Int.MAX_VALUE && it % 1.0 == 0.0 }?.toInt()
+        val servings = servingCount ?: 1
         val nut = j["nutrition_per_serving"] as? JsonObject ?: JsonObject(emptyMap())
-        var calories = nut.n("calories") ?: 0.0
-        val protein = nut.n("protein") ?: 0.0
-        val fat = nut.n("fat") ?: 0.0
-        val carbs = nut.n("carbs") ?: 0.0
-        val complete = ingredients.all { it.calories != null && it.calories >= 0.0 }
-        val fromItems = if (complete) ingredients.sumOf { it.calories ?: 0.0 } / servings else 0.0
-        if (fromItems > 0 && (calories <= 0 || abs(fromItems - calories) > maxOf(60.0, calories * 0.25))) calories = fromItems
-        if (calories <= 0) calories = protein * 4 + fat * 9 + carbs * 4
+        // Суммируем только полный столбец. Остальные показатели могут прийти готовыми на порцию.
+        fun perServing(value: (RecipeIngredient) -> Double?): Double? {
+            if (ingredients.size != rows.size) return null
+            var sum = 0.0
+            for (item in ingredients) sum += value(item) ?: return null
+            return (sum / servings).takeIf(Double::isFinite)
+        }
+        val protein = perServing { it.protein } ?: nut.n("protein")
+        val fat = perServing { it.fat } ?: nut.n("fat")
+        val carbs = perServing { it.carbs } ?: nut.n("carbs")
+        val fromItems = perServing { it.calories }?.takeUnless { sum ->
+            ingredients.any { it.calories == 0.0 } && (nut.n("calories") ?: 0.0) > sum + maxOf(30.0, .1 * sum)
+        }
+        val calories = fromItems?.takeIf { it > 0 } ?: nut.n("calories")?.takeIf { it > 0 }
+            ?: if (protein != null && fat != null && carbs != null) protein * 4 + fat * 9 + carbs * 4 else 0.0
         val tips = (j["tips"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.take(300) }
             .filter { it.isNotBlank() }.take(3).toMutableList()
-        if (!complete) tips.add("Калорийность порции оценочная. Данные есть не для всех ингредиентов.")
+        if (servingCount == null) tips.add("Выход не указан. За одну порцию принято всё блюдо.")
+        if (fromItems == null) tips.add("Для части ингредиентов калорийность неизвестна. Проверьте итог перед записью.")
+        val incomplete = protein == null || fat == null || carbs == null
         val total = j.n("total_minutes")?.takeIf { it > 0 }?.roundToInt()
             ?: steps.sumOf { it.minutes ?: 0.0 }.roundToInt().takeIf { it > 0 }
         val coverTime = j.n("cover_time_sec")?.takeIf { it >= 0 }
@@ -489,7 +527,7 @@ object RecipeAi {
             tags = (j["tags"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.take(24) }.filter { it.isNotBlank() }.take(4),
             ingredients = ingredients,
             steps = steps,
-            nutrition = RecipeNutrition(calories.roundToInt().toDouble(), protein.roundToInt().toDouble(), fat.roundToInt().toDouble(), carbs.roundToInt().toDouble()),
+            nutrition = RecipeNutrition(calories, protein ?: 0.0, fat ?: 0.0, carbs ?: 0.0, incomplete),
             tips = tips,
             source = com.nutrilens.app.data.RecipeSource(kind = src.kind, url = src.url, author = src.author)
         ) to coverTime

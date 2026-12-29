@@ -1,4 +1,7 @@
+import { testMealPortions } from './mealPortion.mjs'
 import 'fake-indexeddb/auto'
+import { testRecipes } from './recipes.mjs'
+import { testGoals } from './goals.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { build } from 'vite'
@@ -12,7 +15,9 @@ const bundle = await build({
   }
 })
 const source = bundle[0].output.find(chunk => chunk.isEntry).code
-const { actions, database, nano, insights, gemini } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'))
+const modules = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'))
+testGoals(modules)
+const { actions, database, nano, insights, gemini } = modules
 const { exportBackup, importBackup, runQueue } = actions
 const { db, saveSettings, getSettings, putJob } = database
 const { NANO_SENIOR, NANO_BACKUP, analyzeMealNano, complete } = nano
@@ -135,4 +140,44 @@ test('automatic browser snapshots rotate every three days and preserve meal phot
   await actions.restoreLocalBackup(start + 3 * day)
   assert.deepEqual((await d.get('meals', 'm')).photoIds, ['a','b'])
   assert.equal((await getSettings()).autoBackups, false)
+})
+
+testRecipes(modules)
+
+testMealPortions(modules)
+
+test('same meals as Android, with confidence and admission checks', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const cases = JSON.parse(await readFile('../app/src/test/resources/meal-cases.json', 'utf8'))
+  for (const { title, input, expected, warn } of cases) {
+    const meal = finalize(input)
+    assert.deepEqual([meal.calories, meal.protein, meal.fat, meal.carbs], expected, title)
+    assert.equal(meal.confidenceScore <= 5, warn, title)
+    assert.equal(meal.calories > 0 && Number.isFinite(meal.calories), expected[0] > 0, title)
+    if (warn && meal.calories) assert.match(meal.aiThoughts, /^Проверьте оценку/, title)
+  }
+})
+
+test('only unambiguous products receive advisory USDA context', () => {
+  const { referenceHint, referenceFor } = modules.references
+  assert.equal(referenceFor('  РИС  отварной ').kcal, 130)
+  assert.equal(referenceFor('рис сухой').kcal, 365)
+  assert.match(referenceHint('200 г рис варёный'), /130/)
+  for (const note of ['рис с курицей 200 г', 'рис', 'рис отварной 200 г с маслом']) assert.equal(referenceHint(note), '')
+  assert.doesNotMatch(modules.prompts.buildMealAnalysisPrompt('', 'рис отварной', '', 0, 'Рецепт'), /Ориентиры USDA/)
+})
+
+test('incomplete AI refinement keeps the previous complete meal', async t => {
+  const d = await db()
+  await saveSettings({ nanoApiKey: 'stub', provider: 'nanogpt' })
+  const original = { id: 'before', date, time: '13:14', name: 'Йогурт', calories: 150, protein: 18, fat: 6,
+    carbs: 6, photoIds: [], items: [], aiThoughts: '', createdAt: Date.now() }
+  await d.put('meals', original)
+  t.mock.method(globalThis, 'fetch', async () => response({ name: 'Йогурт', calories: 120, protein: 15 }))
+  await putJob({ id: 'correction', refineMealId: original.id, status: 'QUEUED', note: 'уточнение', photoIds: [], createdAt: Date.now() })
+  await runQueue()
+  assert.deepEqual(await d.get('meals', original.id), original)
+  assert.match((await d.get('jobs', 'correction')).error, /запись сохранена/)
+  await d.delete('meals', original.id)
+  await d.delete('jobs', 'correction')
 })

@@ -86,7 +86,7 @@ export function activityFromSteps(steps: number[]): number | null {
   const days = steps.filter((s) => s > 0)
   if (days.length < 7) return null
   const avg = days.reduce((a, b) => a + b, 0) / days.length
-  return avg < 5000 ? 1.35 : avg < 7500 ? 1.45 : avg < 10000 ? 1.55 : avg < 12500 ? 1.65 : 1.75
+  return clamp(1.55 + (avg - 9000) / 25000, 1.35, 1.75)
 }
 
 export interface PlanInput {
@@ -96,7 +96,7 @@ export interface PlanInput {
   /** Взвешивания (можно больше окна — лишнее отбросится). */
   weights: { date: string; weight: number }[]
   /** Калории по дням (сумма приёмов пищи). */
-  days: { date: string; kcal: number }[]
+  days: { date: string; kcal: number; goal?: number | null }[]
   /** Последний замер; null — замеров нет. */
   fatPercent: number | null
   targetFat: number
@@ -111,6 +111,7 @@ export interface PlanInput {
   phaseStart?: string | null
   /** Расход прошлого плана — пока окно захватывает прошлый этап, он надёжнее «факта». */
   tdeeHint?: number | null
+  hintObserved?: boolean
 }
 
 /**
@@ -119,9 +120,9 @@ export interface PlanInput {
  */
 export function phaseRate(input: Pick<PlanInput, 'weights' | 'today' | 'phaseStart' | 'weight'>): number | null {
   const t = dayNum(input.today)
-  const from = Math.max(t - PLAN.windowDays + 1, input.phaseStart ? dayNum(input.phaseStart) + PLAN.waterDays : -Infinity)
-  const ws = input.weights
-    .filter((w) => { const n = dayNum(w.date); return n >= from && n <= t && w.weight > 0 })
+  const from = Math.max(t - PLAN.windowDays, input.phaseStart ? dayNum(input.phaseStart) + PLAN.waterDays : -Infinity)
+  const ws = Array.from(new Map(input.weights.map(w => [w.date, w])).values())
+    .filter((w) => { const n = dayNum(w.date); return n >= from && n <= t && w.weight >= 30 && w.weight <= 300 })
     .sort((a, b) => a.date.localeCompare(b.date))
   if (ws.length < PLAN.minWeighIns) return null
   const span = daysBetween(ws[0].date, ws.at(-1)!.date)
@@ -168,41 +169,53 @@ export function plural(n: number, one: string, few: string, many: string): strin
 }
 const dn = (n: number) => `${n} ${plural(n, 'день', 'дня', 'дней')}`
 
-/** Наклон по методу наименьших квадратов: x — дни от первого взвешивания. */
+/** Повторная медиана наклонов. Один скачок веса от воды не задаёт весь тренд. */
 function slope(points: { x: number; y: number }[]): number | null {
   if (points.length < 2) return null
-  const n = points.length
-  const mx = points.reduce((a, p) => a + p.x, 0) / n
-  const my = points.reduce((a, p) => a + p.y, 0) / n
-  let num = 0, den = 0
-  for (const p of points) { num += (p.x - mx) * (p.y - my); den += (p.x - mx) ** 2 }
-  return den > 0 ? num / den : null
+  const median = (values: number[]) => {
+    values.sort((a, b) => a - b)
+    return (values[Math.floor((values.length - 1) / 2)] + values[Math.floor(values.length / 2)]) / 2
+  }
+  return median(points.map(a => median(points.filter(b => a.x !== b.x).map(b => (b.y - a.y) / (b.x - a.x)))))
 }
 
-/**
- * Хватает ли данных за окно, чтобы считать расход по факту. Сегодняшние калории
- * не берём — день ещё не закончился; сегодняшнее взвешивание берём.
- */
-export function assessData(input: Pick<PlanInput, 'weights' | 'days' | 'today'>): DataStatus {
+/** Эвристика только для пересчёта плана. В дневнике остаётся любая запись. */
+export function hasEnoughFood(kcal: number, goal: number): boolean {
+  return Number.isFinite(kcal) && kcal >= Math.max(PLAN.minDayKcal, 0.70 * goal)
+}
+
+export function caloriesOnPlan(days: PlanInput['days'], goal: number, needed: number): boolean {
+  const ratios = days
+    .filter(d => hasEnoughFood(d.kcal, d.goal || goal))
+    .map(d => d.kcal / (d.goal || goal))
+  const mean = ratios.reduce((a, b) => a + b, 0) / ratios.length
+  return ratios.filter(r => r >= 0.90 && r <= 1.10).length >= needed && mean >= 0.90 && mean <= 1.10
+}
+
+/** Еда и вес относятся к одному интервалу между утренними взвешиваниями. */
+export function assessData(input: PlanInput): DataStatus {
   const t = dayNum(input.today)
-  const logged = input.days.filter((d) => {
-    const n = dayNum(d.date)
-    return n >= t - PLAN.windowDays && n < t && d.kcal >= PLAN.minDayKcal
-  })
-  const ws = input.weights
-    .filter((w) => { const n = dayNum(w.date); return n > t - PLAN.windowDays && n <= t && w.weight > 0 })
+  const from = Math.max(t - PLAN.windowDays, input.phaseStart ? dayNum(input.phaseStart) + PLAN.waterDays : -Infinity)
+  const ws = Array.from(new Map(input.weights.map(w => [w.date, w])).values())
+    .filter((w) => { const n = dayNum(w.date); return n >= from && n <= t && w.weight >= 30 && w.weight <= 300 })
     .sort((a, b) => a.date.localeCompare(b.date))
   const spanDays = ws.length >= 2 ? daysBetween(ws[0].date, ws.at(-1)!.date) : 0
-  const s = ws.length >= 2 ? slope(ws.map((w) => ({ x: daysBetween(ws[0].date, w.date), y: w.weight }))) : null
-  const enough = logged.length >= PLAN.minLogDays && ws.length >= PLAN.minWeighIns && spanDays >= PLAN.minSpanDays
+  const ready = ws.length >= PLAN.minWeighIns && spanDays >= PLAN.minSpanDays
+  const s = ready ? slope(ws.map(w => ({ x: daysBetween(ws[0].date, w.date), y: w.weight }))) : null
+  const fp = input.fatPercent ?? (input.female ? 32 : 25)
+  const formula = (370 + 21.6 * input.weight * (1 - fp / 100)) * (input.activity ?? PLAN.defaultActivity)
+  const baseline = input.prev?.calories ?? input.tdeeHint ?? formula
+  const logged = Array.from(new Map(input.days.map(d => [d.date, d])).values())
+    .filter(d => spanDays > 0 && d.date >= ws[0].date && d.date < ws.at(-1)!.date && hasEnoughFood(d.kcal, d.goal || baseline))
+  const needD = Math.max(PLAN.minLogDays, Math.ceil(5 * spanDays / 7)) - logged.length
+  const enough = ready && needD <= 0
 
   const parts: string[] = []
   const needW = PLAN.minWeighIns - ws.length
   const needSpan = PLAN.minSpanDays - spanDays
   if (needW > 0) parts.push(`ещё ${needW} ${plural(needW, 'взвешивание', 'взвешивания', 'взвешиваний')}${needSpan > 0 ? `, растянутых хотя бы на ${dn(needSpan)}` : ''}`)
   else if (needSpan > 0) parts.push(`взвешиваться ещё ${dn(needSpan)}`)
-  const needD = PLAN.minLogDays - logged.length
-  if (needD > 0) parts.push(`ещё ${dn(needD)} с записями еды`)
+  if (needD > 0) parts.push(`ещё ${dn(needD)} с достаточно полным дневником между взвешиваниями`)
 
   return {
     enough,
@@ -255,13 +268,12 @@ export function computePlan(input: PlanInput): FatPlan {
   const st = assessData(input)
   let tdee = baseTdee
   let observed = false
-  // Окно захватывает начало этапа (перерыв ↔ блок): вода и гликоген исказят «факт» —
-  // держим расход прошлого плана, пока окно не окажется целиком внутри этапа.
+  // На старте этапа держим расход прошлого плана, пока в текущем мало данных.
   const crossesPhase = !!input.phaseStart && dayNum(input.phaseStart) + PLAN.waterDays > dayNum(today) - PLAN.windowDays
-  const hint = crossesPhase && input.tdeeHint && input.tdeeHint > 0 ? input.tdeeHint : null
+  const hint = !st.enough && crossesPhase && input.tdeeHint && input.tdeeHint > 0 ? input.tdeeHint : null
   if (hint != null) {
     tdee = clamp(hint, baseTdee * PLAN.tdeeLo, baseTdee * PLAN.tdeeHi)
-    observed = true
+    observed = input.hintObserved ?? false
   } else if (st.enough && st.meanKcal != null && st.slopeKgPerDay != null) {
     tdee = clamp(st.meanKcal - st.slopeKgPerDay * PLAN.kcalPerKg, baseTdee * PLAN.tdeeLo, baseTdee * PLAN.tdeeHi)
     observed = true
@@ -282,16 +294,12 @@ export function computePlan(input: PlanInput): FatPlan {
   if (actualRate != null && actualRate > PLAN.fastLoss) {
     calories += PLAN.guardKcal
     note = 'Вес уходит слишком быстро — добавил калорий, чтобы сберечь мышцы'
-  } else if (actualRate != null && actualRate < PLAN.stallLoss && st.complete) {
-    // Расход по факту уже снижает план; если этого не хватило — ещё −100.
-    if (prev && calories >= prev.calories) calories = prev.calories - PLAN.guardKcal
-    note = 'Вес стоит — немного снизил калории'
   }
 
   // 7. Стабильность: после первого плана — не больше ±150 за пересчёт. Пол — важнее.
   // Первый план по данным не поднимаем резко выше того, что человек реально ел:
   // «быстрое похудение» чаще значит неполный дневник, а не огромный расход.
-  if (!prev && observed && st.meanKcal != null) calories = Math.min(calories, st.meanKcal + PLAN.maxStep)
+  if (!prev && st.enough && st.meanKcal != null) calories = Math.min(calories, st.meanKcal + PLAN.maxStep)
   if (prev) calories = clamp(calories, prev.calories - PLAN.maxStep, prev.calories + PLAN.maxStep)
   calories = Math.max(round10(calories), Math.ceil(floor / 10) * 10)
 
@@ -300,7 +308,8 @@ export function computePlan(input: PlanInput): FatPlan {
 
   if (!note) {
     const delta = prev ? calories - prev.calories : 0
-    if (!prev) note = observed ? 'Расход посчитал по твоим весам и дневнику' : 'Первый план — расход по формуле. Уточню, когда накопятся взвешивания и дневник'
+    if (!prev && hint != null) note = 'Пока мало записей в этом этапе. Взял расход прошлого плана.'
+    else if (!prev) note = observed ? 'Расход посчитал по твоим весам и дневнику' : 'Первый план — расход по формуле. Уточню, когда накопятся взвешивания и дневник'
     else if (prev.target !== targetFat) note = `Новая цель ${targetFat}% — пересчитал план`
     else if (slow && prev.targetRate !== targetRate) note = `До цели близко — темп снизил до ${String(targetRate).replace('.', ',')}% в неделю, чтобы сберечь мышцы`
     else if (prev.fatPercent == null && input.fatPercent != null) note = 'Учёл первый замер — белок теперь от твоей сухой массы'

@@ -123,4 +123,15 @@ class FatBurnProgramTest {
         p = FatBurnProgram.resume(p, start.plusDays(20))
         assertEquals(17, FatBurnProgram.daysInPhase(p, start.plusDays(27)))
     }
+
+    @Test fun `чек-ин после продолжения ждёт полную неделю даже при смене дня недели`() {
+        val tuesday = LocalDate.of(2026, 3, 24)
+        val original = FatBurnProgram.create(tuesday.minusDays(30), 25.0, 13.0, 90.0, true)
+        val program = FatBurnProgram.resume(FatBurnProgram.pause(original, tuesday.minusDays(10)), tuesday)
+        val settings = SettingsEntity(targetFatPercent = 13.0, lastCheckInDate = tuesday.toString(), checkInWeekday = 7)
+            .withProgram(program)
+        assertEquals(tuesday, settings.fatBurnProgramState?.resumedAt)
+        assertEquals(tuesday.plusDays(12), settings.nextCheckInDate(tuesday))
+        assertEquals(tuesday.plusDays(12), settings.nextCheckInDate(tuesday.plusDays(5)))
+    }
 }

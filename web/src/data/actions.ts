@@ -4,6 +4,7 @@ import {
   activityOn, jobs, lastCheckin, workoutOn, latestMeasurement, latestWeight, mealsBetween, mealsOn, notifyChanged, putBodyPhoto, putJob, putPhoto, recentMeals, uid,
   type BodyMeasurement, type Recipe } from './db'
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
+import { MISSING_MACROS, refinementContext } from './mealPortion'
 import { analyzeMeal, chat } from '../ai'
 import { addDays, dayTotals, iso, nowTime } from './insights'
 import { bodyContext, effectiveCalories, effectiveGoals, livePlan, FAT_TARGET_MAX, FAT_TARGET_MIN } from './body'
@@ -90,6 +91,38 @@ function recentContext(meals: Meal[]): string {
     .join('\n')
 }
 
+const staleMeal = 'Запись изменилась или удалена. Открой блюдо заново.'
+const sameMeal = (expected: Meal, current?: Meal) => JSON.stringify(expected) === JSON.stringify(current)
+
+/** Сохраняем исходный снимок формы только если запись с тех пор не менялась. */
+export async function saveMealEdit(original: Meal, revised: Meal): Promise<void> {
+  if (original.id !== revised.id) throw new Error(staleMeal)
+  if (sameMeal(original, revised)) return
+  const tx = (await db()).transaction(['meals', 'jobs'], 'readwrite')
+  const meals = tx.objectStore('meals')
+  if (!sameMeal(original, await meals.get(original.id))) throw new Error(staleMeal)
+  await meals.put(revised)
+  const jobs = tx.objectStore('jobs')
+  for (const job of await jobs.getAll()) {
+    if (job.refineMealId === original.id && job.status !== 'FAILED') {
+      await jobs.put({ ...job, status: 'FAILED', error: 'Блюдо изменено вручную. Повтори уточнение, если оно актуально.' })
+    }
+  }
+  await tx.done
+  notifyChanged()
+}
+
+// Не возобновляем отменённый вручную пересчёт и не воскрешаем удалённые задания.
+async function updateActiveJob(job: Job, status: 'RUNNING' | 'FAILED', error: string | null): Promise<boolean> {
+  const tx = (await db()).transaction('jobs', 'readwrite')
+  const current = await tx.store.get(job.id)
+  if (!current || current.status === 'FAILED' || current.note !== job.note) return false
+  await tx.store.put({ ...current, status, error })
+  await tx.done
+  notifyChanged()
+  return true
+}
+
 let running = false
 
 /**
@@ -103,12 +136,12 @@ export async function runQueue(onDone?: (meal: Meal) => void): Promise<void> {
     for (;;) {
       const next = (await jobs()).find((j) => j.status === 'QUEUED' || j.status === 'RUNNING')
       if (!next) break
-      await putJob({ ...next, status: 'RUNNING', error: null })
+      if (!await updateActiveJob(next, 'RUNNING', null)) continue
       try {
         const meal = await processJob(next)
         onDone?.(meal)
       } catch (e) {
-        await putJob({ ...next, status: 'FAILED', error: (e as Error).message })
+        await updateActiveJob(next, 'FAILED', (e as Error).message)
       }
     }
   } finally {
@@ -126,11 +159,8 @@ async function processJob(job: Job): Promise<Meal> {
     if (!p) throw new Error('Не удалось прочитать все снимки. Выбери фотографии заново.')
     images.push(await blobToBase64(p.full))
   }
-  const recent = recentContext(await recentMeals(10))
-  const currentResultContext = existing
-    ? `${existing.name}: ${existing.calories} ккал, Б ${existing.protein} Ж ${existing.fat} У ${existing.carbs}. Продукты: ` +
-      existing.items.map((i) => `${i.name} ${i.weightG} г ${i.calories} ккал`).join('; ')
-    : ''
+  const recent = recentContext((await recentMeals(10)).filter(m => m.id !== existing?.id))
+  const currentResultContext = existing ? refinementContext(existing) : ''
   const r = await analyzeMeal(settings, {
     images,
     userContext: settings.userContext || 'не указано',
@@ -139,6 +169,10 @@ async function processJob(job: Job): Promise<Meal> {
     currentResultContext
   })
   if (!(r.calories > 0) || !Number.isFinite(r.calories)) throw new Error('Не удалось определить калорийность блюда. Уточни состав или вес.')
+  if (existing && r.aiThoughts.includes(MISSING_MACROS) && !existing.aiThoughts.includes(MISSING_MACROS) &&
+    existing.protein + existing.fat + existing.carbs > 0) {
+    throw new Error('В уточнении нет полных БЖУ. Старая запись сохранена. Уточни состав или измени порцию вручную.')
+  }
   const submitted = new Date(job.createdAt)
   const meal: Meal = {
     id: existing?.id ?? job.id,
@@ -162,11 +196,11 @@ async function processJob(job: Job): Promise<Meal> {
   // Удаление задачи и запись результата должны переживать перезапуск вместе.
   const tx = (await db()).transaction(['meals', 'jobs'], 'readwrite')
   const meals = tx.objectStore('meals')
-  if (existing && !(await meals.getKey(existing.id))) throw new Error('Это блюдо уже удалено')
-  if (await tx.objectStore('jobs').getKey(job.id)) {
-    await meals.put(meal)
-    await tx.objectStore('jobs').delete(job.id)
-  }
+  if (existing && !sameMeal(existing, await meals.get(existing.id))) throw new Error(staleMeal)
+  const active = await tx.objectStore('jobs').get(job.id)
+  if (active?.status !== 'RUNNING' || active.note !== job.note) throw new Error(staleMeal)
+  await meals.put(meal)
+  await tx.objectStore('jobs').delete(job.id)
   await tx.done
   notifyChanged()
   return meal

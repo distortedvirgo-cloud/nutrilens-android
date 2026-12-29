@@ -101,7 +101,9 @@ object FatBurnProgram {
          * Разовая карточка на «Сегодня» до «Понятно»: «Режим стал программой» после перехода
          * со старой версии или смена этапа при открытии приложения (перерыв закончился). null — нет.
          */
-        val notice: Notice? = null
+        val notice: Notice? = null,
+        /** Граница для чек-инов и расчёта расхода после перерыва пользователя. */
+        val resumedAt: LocalDate? = null
     ) {
         val currentPhase: Phase? get() = phases.getOrNull(current)
         val paused: Boolean get() = pausedSince != null
@@ -214,7 +216,7 @@ object FatBurnProgram {
      * и всё после собираются заново от процента на старте блока (в перерыве — от текущего).
      * В удержании и после итога меняется только цель.
      */
-    fun retarget(p: Program, newTarget: Double, currentFat: Double?, weightKg: Double, male: Boolean): Program {
+    fun retarget(p: Program, newTarget: Double, currentFat: Double?, weightKg: Double, male: Boolean, pace: FatBurnPlanner.Pace? = null): Program {
         val phase = p.currentPhase ?: return p.copy(target = newTarget)
         if (phase.type == PhaseType.MAINTENANCE || p.completed) {
             return p.copy(
@@ -227,14 +229,14 @@ object FatBurnProgram {
         val maintenance = Phase(PhaseType.MAINTENANCE, 1, MAINTENANCE_WEEKS, newTarget)
         val phases: List<Phase> = if (phase.type == PhaseType.BLOCK) {
             val from = phase.startFat ?: currentFat ?: p.startFat
-            val fresh = planBlocks(from, newTarget, weightKg, male, firstIndex)
+            val fresh = planBlocks(from, newTarget, weightKg, male, firstIndex, pace)
             // Текущий блок сохраняет дату старта и прожитые дни, меняются длина и цель.
             val head = fresh.firstOrNull()?.let {
                 phase.copy(plannedWeeks = it.plannedWeeks, targetFat = it.targetFat)
             } ?: phase.copy(targetFat = newTarget)
             done + head + fresh.drop(1) + maintenance
         } else {
-            done + phase + planBlocks(currentFat ?: p.startFat, newTarget, weightKg, male, firstIndex) + maintenance
+            done + phase + planBlocks(currentFat ?: p.startFat, newTarget, weightKg, male, firstIndex, pace) + maintenance
         }
         return p.copy(target = newTarget, phases = phases)
     }
@@ -399,7 +401,7 @@ object FatBurnProgram {
     fun resume(p: Program, today: LocalDate): Program {
         val since = p.pausedSince ?: return p
         val days = ChronoUnit.DAYS.between(since, today).toInt().coerceAtLeast(0)
-        return p.copy(pausedSince = null, pausedDays = p.pausedDays + days)
+        return p.copy(pausedSince = null, pausedDays = p.pausedDays + days, resumedAt = today)
     }
 
     /** «Остаться на удержании» после итога: удержание продолжается без срока. */

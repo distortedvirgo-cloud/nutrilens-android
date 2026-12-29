@@ -1,5 +1,6 @@
 package com.nutrilens.app.ui
 
+import kotlin.math.roundToInt
 import android.app.Application
 import android.content.ClipboardManager
 import android.content.Context
@@ -331,7 +332,7 @@ private fun RecipeCard(r: Recipe, onOpen: () -> Unit, onFavorite: () -> Unit) {
                         Text(" $it мин   ", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Icon(Icons.Rounded.LocalFireDepartment, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text(" ${r.nutrition.calories.toInt()}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(" ${r.nutrition.calories.roundToInt()}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }

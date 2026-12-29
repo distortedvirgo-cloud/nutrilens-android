@@ -13,7 +13,8 @@ data class DailyNutrition(
     val calories: Double,
     val protein: Double,
     val fat: Double,
-    val carbs: Double
+    val carbs: Double,
+    val goal: Double?
 )
 
 data class DatedMealName(val date: String, val name: String)
@@ -44,8 +45,12 @@ abstract class MealDao {
     abstract suspend fun mealsBetween(start: String, end: String): List<MealEntity>
 
     @Query("""
-        SELECT date, SUM(calories) AS calories, SUM(protein) AS protein, SUM(fat) AS fat, SUM(carbs) AS carbs
-        FROM meals WHERE date BETWEEN :start AND :end GROUP BY date ORDER BY date
+        SELECT m.date, SUM(m.calories) AS calories, SUM(m.protein) AS protein,
+               SUM(m.fat) AS fat, SUM(m.carbs) AS carbs,
+               (SELECT firstMeal.dailyGoalSnapshot FROM meals AS firstMeal
+                WHERE firstMeal.date = m.date AND firstMeal.dailyGoalSnapshot > 0
+                ORDER BY firstMeal.time, firstMeal.createdAt, firstMeal.id LIMIT 1) AS goal
+        FROM meals AS m WHERE m.date BETWEEN :start AND :end GROUP BY m.date ORDER BY m.date
     """)
     abstract suspend fun dailyNutrition(start: String, end: String): List<DailyNutrition>
 

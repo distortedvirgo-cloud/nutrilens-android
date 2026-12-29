@@ -70,14 +70,15 @@ object CheckInPlanner {
         val workout: Boolean,
         val hasActivity: Boolean = false,
         val steps: Int? = null,
-        val sleptWell: Boolean? = null
+        val sleptWell: Boolean? = null,
+        val goal: Double? = null
     ) {
         fun toScoreDay(): DayScore.Day = DayScore.Day(date, kcal, protein, workout, hasActivity, steps, sleptWell)
     }
 
     data class Review(
         val periodDays: Int,
-        /** Дней с записями ≥ 800 ккал. */
+        /** Дней, где набрано ≥ 800 ккал и ≥ 70% цели. */
         val diaryDays: Int,
         val diaryNeeded: Int,
         /** Оценка дня ≥ 70 (дни до 3.23 — калории в −10%…+5% и белок ≥ 90%). */
@@ -109,12 +110,13 @@ object CheckInPlanner {
         weeklyLossPercent: Double?,
         stepGoal: Int = DayScore.DEFAULT_STEP_GOAL
     ): Review {
-        val logged = days.filter { it.kcal >= FatBurnPlanner.MIN_DAY_KCAL }
+        fun target(d: Day) = d.goal?.takeIf { it > 0 } ?: planCalories
+        val logged = days.filter { FatBurnPlanner.hasEnoughFood(it.kcal, target(it)) }
         val proteinOk = { d: Day -> planProtein > 0 && d.protein >= planProtein * 0.9 }
         // Хороший день — по оценке дня; дни без записи активности (до 3.23) — по старому правилу.
-        val good = logged.count { d -> DayScore.isGood(d.toScoreDay(), planCalories, planProtein, stepGoal) }
+        val good = logged.count { d -> DayScore.isGood(d.toScoreDay(), target(d), planProtein, stepGoal) }
         val scored = logged.filter { it.hasActivity }
-            .map { DayScore.compute(it.toScoreDay(), planCalories, planProtein, stepGoal).total }
+            .map { DayScore.compute(it.toScoreDay(), target(it), planProtein, stepGoal).total }
         val avgScore = if (scored.isEmpty()) null else scored.average()
         val proteinDays = logged.count(proteinOk)
         val workouts = days.count { it.workout }
@@ -139,6 +141,9 @@ object CheckInPlanner {
             else -> "Мышцы под защитой: силовые, белок и спокойный темп"
         }
         val diaryComplete = logged.size >= diaryNeeded
+        val triedPlan = FatBurnPlanner.caloriesOnPlan(
+            logged.map { FatBurnPlanner.DayValue(it.date, it.kcal, it.goal) }, planCalories, diaryNeeded
+        )
         val action = when {
             !diaryComplete -> "Записывай еду каждый день, даже перекусы, — тогда план станет точнее"
             !proteinGood -> "Белок в каждый приём пищи: творог, яйца, курица, рыба — до ${planProtein.roundToInt()} г в день"

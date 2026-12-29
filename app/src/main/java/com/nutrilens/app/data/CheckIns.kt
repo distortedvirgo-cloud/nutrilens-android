@@ -100,7 +100,18 @@ private fun parseDate(s: String?): LocalDate? = s?.let { runCatching { LocalDate
  * режима, иначе дата плана (для тех, кто включил режим ещё в 3.21).
  */
 val SettingsEntity.checkInReference: LocalDate?
-    get() = parseDate(lastCheckInDate) ?: parseDate(fatBurnStartDate) ?: parseDate(planDate)
+    get() = listOfNotNull(
+        parseDate(lastCheckInDate) ?: parseDate(fatBurnStartDate) ?: parseDate(planDate),
+        fatBurnProgramState?.resumedAt
+    ).maxOrNull()
+
+/** После паузы ждём семь дней: отчёт за неделю не должен захватить дни на поддержании. */
+private val SettingsEntity.scheduleReference: LocalDate?
+    get() {
+        val date = checkInReference ?: return null
+        return if (date == fatBurnProgramState?.resumedAt)
+            date.plusDays(7L - CheckInPlanner.MIN_GAP_DAYS) else date
+    }
 
 /**
  * Чек-ины идут, пока программа не на паузе и не ждёт выбора после итога:
@@ -115,8 +126,8 @@ val SettingsEntity.checkInsActive: Boolean
 
 /** Пора ли подвести неделю: режим включён, программа идёт и подошёл (или прошёл) день чек-ина. */
 fun SettingsEntity.isCheckInDue(today: LocalDate = LocalDate.now()): Boolean =
-    checkInsActive && CheckInPlanner.isDue(today, checkInWeekday, checkInReference)
+    checkInsActive && CheckInPlanner.isDue(today, checkInWeekday, scheduleReference)
 
 /** Ближайший чек-ин; null — режим выключен. */
 fun SettingsEntity.nextCheckInDate(today: LocalDate = LocalDate.now()): LocalDate? =
-    if (!checkInsActive) null else CheckInPlanner.nextDate(today, checkInWeekday, checkInReference)
+    if (!checkInsActive) null else CheckInPlanner.nextDate(today, checkInWeekday, scheduleReference)

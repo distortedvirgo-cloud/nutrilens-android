@@ -30,15 +30,21 @@ export function ProgressScreen() {
     const end = iso(today)
     const meals = await mealsBetween(start, end)
     const settings = await getSettings()
+    const goal = effectiveCalories(settings)
     const byDay = new Map<string, number>()
+    const snapshots = new Map<string, number>()
     let protein = 0
-    meals.forEach((m) => { byDay.set(m.date, (byDay.get(m.date) ?? 0) + m.calories); protein += m.protein })
+    meals.sort((a, b) => a.time.localeCompare(b.time) || a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+    for (const m of meals) {
+      byDay.set(m.date, (byDay.get(m.date) ?? 0) + m.calories)
+      if (!snapshots.has(m.date) && m.dailyGoalSnapshot && m.dailyGoalSnapshot > 0) snapshots.set(m.date, m.dailyGoalSnapshot)
+      protein += m.protein
+    }
     const days = Array.from({ length: period }, (_, i) => {
       const d = addDays(today, -(period - 1 - i))
-      return { date: iso(d), kcal: byDay.get(iso(d)) ?? 0 }
+      return { date: iso(d), kcal: byDay.get(iso(d)) ?? 0, goal: snapshots.get(iso(d)) ?? goal }
     })
     const active = days.filter((d) => d.kcal > 0)
-    const goal = effectiveCalories(settings)
     const water = await waterBetween(start, end)
     const w = (await latestWeight())?.weight ?? null
     // Тренд считаем с запасом в месяц до начала периода — чтобы линия не стартовала с сырой цифры.
@@ -47,8 +53,7 @@ export function ProgressScreen() {
       days, goal,
       avg: active.length ? active.reduce((a, d) => a + d.kcal, 0) / active.length : 0,
       avgProtein: active.length ? protein / active.length : 0,
-      inGoal: active.length ? Math.round((active.filter((d) => d.kcal <= goal * 1.05 && d.kcal >= goal * 0.8).length / active.length) * 100) : 0,
-      over: active.filter((d) => d.kcal > goal).length,
+      inGoal: active.length ? Math.round((active.filter((d) => d.kcal <= d.goal * 1.05 && d.kcal >= d.goal * 0.8).length / active.length) * 100) : 0,
       activeCount: active.length,
       streak: calcStreak(await allMealDates(), today),
       trend, start, end,
@@ -119,19 +124,22 @@ export function ProgressScreen() {
   )
 }
 
-function monthly(days: { date: string; kcal: number }[]) {
-  const map = new Map<string, number[]>()
+type CalorieDay = { date: string; kcal: number; goal: number }
+
+function monthly(days: CalorieDay[]) {
+  const map = new Map<string, CalorieDay[]>()
   days.forEach((d) => {
     if (!d.kcal) return
     const k = d.date.slice(0, 7)
-    map.set(k, [...(map.get(k) ?? []), d.kcal])
+    map.set(k, [...(map.get(k) ?? []), d])
   })
   const now = new Date()
   return Array.from({ length: 12 }, (_, i) => {
     const d = new Date(now.getFullYear(), now.getMonth() - 11 + i, 1)
     const k = iso(d).slice(0, 7)
     const v = map.get(k) ?? []
-    return { date: `${k}-01`, kcal: v.length ? v.reduce((a, b) => a + b, 0) / v.length : 0 }
+    return { date: `${k}-01`, kcal: v.length ? v.reduce((a, b) => a + b.kcal, 0) / v.length : 0,
+      goal: v.length ? v.reduce((a, b) => a + b.goal, 0) / v.length : 0 }
   })
 }
 
@@ -145,7 +153,7 @@ const Stat = ({ icon, tint, v, l }: { icon: React.ReactNode; tint: string; v: st
   </div>
 )
 
-function Calories({ days, goal, mode }: { days: { date: string; kcal: number }[]; goal: number; mode: 'wd' | 'date' | 'month' }) {
+function Calories({ days, goal, mode }: { days: CalorieDay[]; goal: number; mode: 'wd' | 'date' | 'month' }) {
   const max = Math.max(goal, ...days.map((d) => d.kcal)) * 1.15 || 1
   const H = 170
   return (
@@ -153,7 +161,7 @@ function Calories({ days, goal, mode }: { days: { date: string; kcal: number }[]
       <div>
         <div className="title">{mode === 'month' ? 'Средние калории по месяцам' : 'Калории по дням'}</div>
         <div className="row gap-12 label" style={{ marginTop: 4 }}>
-          <Legend c="var(--brand-from)" t="в цели" /><Legend c="var(--warn-from)" t="до +200" /><Legend c="var(--tertiary)" t="выше" />
+          <Legend c="var(--brand-from)" t="80–105% цели" /><Legend c="var(--warn-from)" t="ниже" /><Legend c="var(--tertiary)" t="выше" />
         </div>
       </div>
       <div style={{ position: 'relative', height: H, display: 'grid', gridTemplateColumns: `repeat(${days.length}, 1fr)`, alignItems: 'end', gap: days.length > 14 ? 2 : 8 }}
@@ -161,7 +169,7 @@ function Calories({ days, goal, mode }: { days: { date: string; kcal: number }[]
         <div style={{ position: 'absolute', left: 0, right: 0, bottom: (goal / max) * H, borderTop: '1.5px dashed color-mix(in srgb, var(--text-2) 60%, transparent)', zIndex: 1 }} />
         {days.map((d, i) => {
           const h = d.kcal > 0 ? Math.max(6, (d.kcal / max) * H) : 0
-          const bg = d.kcal > goal + 200 ? 'var(--tertiary)' : d.kcal > goal ? 'var(--warn-from)' : 'linear-gradient(to top, var(--brand-to), var(--brand-from))'
+          const bg = d.kcal > d.goal * 1.05 ? 'var(--tertiary)' : d.kcal < d.goal * 0.8 ? 'var(--warn-from)' : 'linear-gradient(to top, var(--brand-to), var(--brand-from))'
           return (
             <div key={d.date} style={{ height: H, display: 'flex', alignItems: 'flex-end', justifyContent: 'center', borderRadius: 8, background: 'var(--surface-low)' }}>
               <div style={{
@@ -179,7 +187,7 @@ function Calories({ days, goal, mode }: { days: { date: string; kcal: number }[]
           return <span key={d.date} className="label" style={{ textAlign: 'center', fontSize: 10.5 }}>{label}</span>
         })}
       </div>
-      <div className="small">Пунктир — цель {Math.round(goal)} ккал</div>
+      <div className="small">Пунктир — текущая цель {Math.round(goal)} ккал</div>
       <style>{'@keyframes grow { from { transform: scaleY(0); } to { transform: scaleY(1); } }'}</style>
     </div>
   )

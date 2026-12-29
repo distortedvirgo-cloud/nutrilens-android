@@ -17,7 +17,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.concurrent.TimeUnit
-import kotlin.math.abs
 
 /**
  * Клиент Gemini REST API для анализа фото еды. Порт веб-версии
@@ -149,6 +148,7 @@ class GeminiApi(private val apiKey: String) {
                         put("carbs", buildJsonObject { put("type", "NUMBER") })
                         put("aiThoughts", buildJsonObject { put("type", "STRING") })
                         put("reasoning", buildJsonObject { put("type", "STRING") })
+                        put("clarification", buildJsonObject { put("type", "STRING") })
                         put("confidence_score", buildJsonObject { put("type", "NUMBER") })
                         put("health_score", buildJsonObject { put("type", "NUMBER") })
                         put("health_note", buildJsonObject { put("type", "STRING") })
@@ -160,6 +160,10 @@ class GeminiApi(private val apiKey: String) {
                                     put("name", buildJsonObject { put("type", "STRING") })
                                     put("estimated_weight_g", buildJsonObject { put("type", "NUMBER") })
                                     put("portion_basis", buildJsonObject { put("type", "STRING") })
+                                    put("nutrition_source", buildJsonObject { put("type", "STRING") })
+                                    for (key in listOf("protein_per_100g", "fat_per_100g", "carbs_per_100g")) {
+                                        put(key, buildJsonObject { put("type", "NUMBER") })
+                                    }
                                     put("calorie_density", buildJsonObject { put("type", "NUMBER") })
                                     put("calories", buildJsonObject { put("type", "NUMBER") })
                                     put("protein", buildJsonObject { put("type", "NUMBER") })
@@ -172,7 +176,9 @@ class GeminiApi(private val apiKey: String) {
                                     "propertyOrdering",
                                     buildJsonArray {
                                         add("name"); add("portion_basis"); add("estimated_weight_g")
-                                        add("calorie_density"); add("breakdown")
+                                        add("nutrition_source"); add("calorie_density")
+                                        add("protein_per_100g"); add("fat_per_100g"); add("carbs_per_100g")
+                                        add("breakdown")
                                         add("calories"); add("protein"); add("fat"); add("carbs")
                                     }
                                 )
@@ -201,7 +207,7 @@ class GeminiApi(private val apiKey: String) {
                         buildJsonArray {
                             add("reasoning"); add("items"); add("name")
                             add("calories"); add("protein"); add("fat"); add("carbs")
-                            add("aiThoughts"); add("confidence_score"); add("health_score"); add("health_note")
+                            add("aiThoughts"); add("clarification"); add("confidence_score"); add("health_score"); add("health_note")
                         }
                     )
                     put(
@@ -254,35 +260,4 @@ internal fun stripJsonFence(text: String): String {
         }
     }
     return trimmed
-}
-
-/**
- * Фикс дрейфа (как в веб-версии): если сумма КБЖУ по items существенно
- * расходится с итоговыми полями верхнего уровня — верим сумме items.
- */
-internal fun fixMealDrift(
-    result: MealAnalysisResult,
-    items: List<AnalyzedItemResult>
-): MealAnalysisResult {
-    if (items.isEmpty()) return result.copy(items = items)
-    // Сумма частичного состава не должна вытеснять готовый итог модели.
-    val sumCalories = items.sumOf { it.calories }
-    val complete = result.items.all {
-        it.calories >= 0.0 || (it.weightG > 0.0 && it.calorieDensity > 0.0) ||
-            (it.protein >= 0.0 && it.fat >= 0.0 && it.carbs >= 0.0)
-    }
-    val drift = complete && sumCalories > 0.0 &&
-        abs(sumCalories - result.calories) > maxOf(30.0, result.calories * 0.10)
-    fun macro(total: Double, value: (AnalyzedItemResult) -> Double): Double {
-        if (total <= 0.0 || (drift && result.items.all { value(it) >= 0.0 })) return items.sumOf(value)
-        return total
-    }
-
-    return result.copy(
-        items = items,
-        calories = if (result.calories <= 0.0 || drift) sumCalories else result.calories,
-        protein = macro(result.protein) { it.protein },
-        fat = macro(result.fat) { it.fat },
-        carbs = macro(result.carbs) { it.carbs }
-    )
 }

@@ -205,7 +205,7 @@ function RecipeCard({ r, onOpen }: { r: Recipe; onOpen: () => void }) {
         <div style={{ fontWeight: 800, fontSize: 15, lineHeight: 1.25, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden', minHeight: 37 }}>{r.title}</div>
         <div className="row gap-8 label num" style={{ color: 'var(--text-2)' }}>
           {r.totalMinutes ? <span className="row" style={{ gap: 3 }}><IcClock size={13} />{r.totalMinutes} мин</span> : null}
-          <span className="row" style={{ gap: 3 }}><IcFlame size={13} />{r.nutrition.calories}</span>
+          <span className="row" style={{ gap: 3 }}><IcFlame size={13} />{Math.round(r.nutrition.calories)}</span>
         </div>
       </div>
     </button>

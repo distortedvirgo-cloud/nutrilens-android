@@ -14,6 +14,7 @@ import kotlinx.coroutines.CancellationException
 import androidx.work.WorkerParameters
 import com.nutrilens.app.ai.ImagePrep
 import com.nutrilens.app.ai.NO_FOOD_ERROR
+import com.nutrilens.app.ai.NO_ENERGY_ERROR
 import com.nutrilens.app.ai.analyzeMealCascade
 import com.nutrilens.app.ai.buildRecentMealsContext
 import com.nutrilens.app.data.AnalysisJobRepository
@@ -131,6 +132,7 @@ class MealAnalysisWorker(context: Context, params: WorkerParameters) : Coroutine
                 error += " · Фон ограничен телефоном? Дайте NutriLens «работу без ограничений» (Настройки → Фоновая работа)"
             }
             val nonRetryable = (e is NanoGptHttpException && e.permanent) || error.startsWith(NO_FOOD_ERROR) ||
+                error == NO_ENERGY_ERROR ||
                 error.startsWith(com.nutrilens.app.ai.GeminiTransport.DAILY_LIMIT_ERROR) ||
                 lower.contains("http 400") ||
                 lower.contains("http 403") ||

@@ -23,11 +23,11 @@ data class MealAnalysisResult(
     @Serializable(with = StringOrListSerializer::class)
     val name: String,
     // Итоговые КБЖУ могут отсутствовать в ответе (часть reasoning-моделей отдаёт
-    // только items) — fixMealDrift достраивает их из суммы по продуктам.
+    // только items). Сохраняем пропуски БЖУ до проверки в finalizeMeal.
     val calories: Double = 0.0,
-    val protein: Double = 0.0,
-    val fat: Double = 0.0,
-    val carbs: Double = 0.0,
+    val protein: Double = Double.NaN,
+    val fat: Double = Double.NaN,
+    val carbs: Double = Double.NaN,
     // Reasoning-модели иногда отдают строковые поля массивом строк (например
     // "aiThoughts": ["Том-ям с грибами", ...]) — склеиваем в одну строку.
     @Serializable(with = StringOrListSerializer::class)
@@ -43,7 +43,9 @@ data class MealAnalysisResult(
     @SerialName("health_score") val healthScore: Double? = null,
     @Serializable(with = StringOrListSerializer::class)
     @SerialName("health_note") val healthNote: String? = null,
-    val items: List<AnalyzedItemResult> = emptyList()
+    val items: List<AnalyzedItemResult> = emptyList(),
+    @Serializable(with = StringOrListSerializer::class)
+    val clarification: String = ""
 )
 
 /**
@@ -63,7 +65,11 @@ data class AnalyzedItemResult(
     val fat: Double = Double.NaN,
     val carbs: Double = Double.NaN,
     @Serializable(with = StringOrListSerializer::class)
-    val breakdown: String = ""
+    val breakdown: String = "",
+    @SerialName("nutrition_source") val nutritionSource: String = "",
+    @SerialName("protein_per_100g") val proteinPer100g: Double? = null,
+    @SerialName("fat_per_100g") val fatPer100g: Double? = null,
+    @SerialName("carbs_per_100g") val carbsPer100g: Double? = null
 )
 
 /**

@@ -111,6 +111,7 @@ import kotlin.math.roundToInt
 data class DayStat(
     val date: LocalDate,
     val kcal: Double,
+    val goal: Double,
     val protein: Double,
     val fat: Double = 0.0,
     val carbs: Double = 0.0
@@ -134,6 +135,7 @@ data class ReportState(
     val avgProtein: Double = 0.0,
     val adherencePct: Int = 0,
     val recentAvg: Double = 0.0,
+    val recentGoal: Double = 0.0,
     val recentData: String = "",
     val loaded: Boolean = false
 )
@@ -225,6 +227,7 @@ class ReportViewModel(application: Application) : AndroidViewModel(application) 
             DayStat(
                 date = date,
                 kcal = totals?.calories ?: 0.0,
+                goal = totals?.goal ?: goal,
                 protein = totals?.protein ?: 0.0,
                 fat = totals?.fat ?: 0.0,
                 carbs = totals?.carbs ?: 0.0
@@ -232,7 +235,7 @@ class ReportViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         val withMeals = days.filter { it.kcal > 0 }
-        val overDays = withMeals.count { it.kcal > goal }
+        val overDays = withMeals.count { it.kcal > it.goal * 1.05 }
 
         // Год: 12 месячных корзин — средняя калорийность активного дня в месяце.
         val monthly = if (period >= 365) {
@@ -242,6 +245,7 @@ class ReportViewModel(application: Application) : AndroidViewModel(application) 
                 val list = byMonth[ym].orEmpty()
                 DayStat(
                     date = ym.atDay(1),
+                    goal = if (list.isEmpty()) goal else list.map { it.goal }.average(),
                     kcal = if (list.isEmpty()) 0.0 else list.sumOf { it.kcal } / list.size,
                     protein = if (list.isEmpty()) 0.0 else list.sumOf { it.protein } / list.size,
                     fat = if (list.isEmpty()) 0.0 else list.sumOf { it.fat } / list.size,
@@ -253,7 +257,7 @@ class ReportViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         val adherence = if (withMeals.isEmpty()) 0
-        else ((withMeals.size - overDays) * 100) / withMeals.size
+        else (100.0 * withMeals.count { it.kcal in (it.goal * 0.8)..(it.goal * 1.05) } / withMeals.size).roundToInt()
         val recentThree = withMeals.takeLast(3)
         val recentAvg = if (recentThree.isEmpty()) 0.0
         else recentThree.sumOf { it.kcal } / recentThree.size
@@ -262,7 +266,7 @@ class ReportViewModel(application: Application) : AndroidViewModel(application) 
             db.mealDao().namesForDays(recent.map { it.date.toString() }).groupBy({ it.date }, { it.name })
         }
         val recentData = recent.joinToString("\n") { d ->
-            "${d.date}: ${d.kcal.roundToInt()} ккал " +
+            "${d.date}: ${d.kcal.roundToInt()} ккал при цели ${d.goal.roundToInt()} ккал " +
                 "(Б:${d.protein.roundToInt()} Ж:${d.fat.roundToInt()} У:${d.carbs.roundToInt()}). " +
                 "Ел: ${names[d.date.toString()].orEmpty().joinToString(", ").ifBlank { "—" }}"
         }
@@ -306,6 +310,7 @@ class ReportViewModel(application: Application) : AndroidViewModel(application) 
             else withMeals.sumOf { it.protein } / withMeals.size,
             adherencePct = adherence,
             recentAvg = recentAvg,
+            recentGoal = if (recentThree.isEmpty()) goal else recentThree.map { it.goal }.average(),
             recentData = recentData,
             loaded = true
         )
@@ -476,7 +481,7 @@ private fun NarrativeCard(state: ReportState) {
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    "дней в цели · ${state.days.count { it.kcal > 0 }} активных",
+                    "дней в диапазоне 80–105% · ${state.days.count { it.kcal > 0 }} активных",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(bottom = 3.dp)
@@ -487,13 +492,13 @@ private fun NarrativeCard(state: ReportState) {
             if (state.overDays > 0) {
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    "Дней выше цели: ${state.overDays}",
+                    "Дней выше 105% цели · ${state.overDays}",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
             if (state.recentAvg > 0) {
-                val delta = state.recentAvg - state.goal
+                val delta = state.recentAvg - state.recentGoal
                 val line = when {
                     kotlin.math.abs(delta) <= 60 ->
                         "По последним записям: ${state.recentAvg.roundToInt()} ккал — держитесь цели"
@@ -544,7 +549,7 @@ private fun SummaryGrid(state: ReportState) {
         SummaryCard(
             icon = Icons.AutoMirrored.Rounded.TrendingUp,
             value = "${state.overDays}",
-            label = "дней выше цели",
+            label = "выше 105% цели",
             accent = MaterialTheme.colorScheme.tertiary,
             modifier = Modifier.weight(1f).staggeredIn(5)
         )
@@ -583,8 +588,7 @@ private fun SummaryCard(
 
 /**
  * labelMode: 0 — дни недели, 1 — даты, 2 — месяцы.
- * Статусы баров как в веб-версии: в цели — изумруд, до +200 ккал — янтарный,
- * выше — терракотовый (раньше оба «перебора» рисовались одним цветом).
+ * Цвет зависит от цели на дату записи, пунктир показывает текущую цель.
  * Бары «вырастают» снизу при каждой смене данных.
  */
 @Composable
@@ -609,9 +613,9 @@ private fun CalorieCard(
             )
             Spacer(Modifier.height(4.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                LegendDot(c.brandFrom, "в цели")
+                LegendDot(c.brandFrom, "80–105% цели")
                 Spacer(Modifier.width(12.dp))
-                LegendDot(c.warnFrom, "до +200")
+                LegendDot(c.warnFrom, "ниже")
                 Spacer(Modifier.width(12.dp))
                 LegendDot(MaterialTheme.colorScheme.tertiary, "выше")
             }
@@ -654,8 +658,8 @@ private fun CalorieCard(
                     if (h > 0f) {
                         val top = size.height - h
                         val brush = when {
-                            day.kcal > state.goal + 200 -> SolidColor(over)
-                            day.kcal > state.goal -> SolidColor(warn)
+                            day.kcal > day.goal * 1.05 -> SolidColor(over)
+                            day.kcal < day.goal * 0.8 -> SolidColor(warn)
                             else -> Brush.verticalGradient(listOf(okFrom, okTo), startY = top, endY = size.height)
                         }
                         drawRoundRect(
@@ -699,7 +703,7 @@ private fun CalorieCard(
             }
             Spacer(Modifier.height(6.dp))
             Text(
-                "Пунктир — цель ${state.goal.roundToInt()} ккал",
+                "Пунктир — текущая цель ${state.goal.roundToInt()} ккал",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

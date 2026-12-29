@@ -26,6 +26,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
@@ -66,6 +67,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -79,6 +81,7 @@ import com.nutrilens.app.data.Recipe
 import com.nutrilens.app.data.RecipeFormat
 import com.nutrilens.app.data.RecipeIngredient
 import com.nutrilens.app.data.RecipeRepository
+import com.nutrilens.app.data.parsePortionNumber
 import com.nutrilens.app.ui.theme.NutriTheme
 import com.nutrilens.app.ui.theme.macroPalette
 import kotlinx.coroutines.delay
@@ -95,7 +98,7 @@ class RecipeDetailViewModel(app: Application, state: SavedStateHandle) : Android
     val recipe: StateFlow<Recipe?> = repo.observe(id).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
     fun save(r: Recipe) = viewModelScope.launch { repo.put(r) }
     fun delete(r: Recipe) = viewModelScope.launch { repo.delete(r.id) }
-    suspend fun log(r: Recipe, portions: Double) = repo.logToDiary(r, portions)
+    suspend fun log(r: Recipe, portions: Double, grams: Double?) = repo.logToDiary(r, portions, grams)
 }
 
 private val SOURCE_LABEL = mapOf("youtube" to "Открыть на YouTube", "tiktok" to "Открыть в TikTok", "instagram" to "Открыть в Instagram", "web" to "Открыть источник")
@@ -107,7 +110,6 @@ fun RecipeDetailScreen(onBack: () -> Unit, onMessage: (String) -> Unit, viewMode
     val recipe = r ?: return
     val context = LocalContext.current
     val uri = LocalUriHandler.current
-    val scope = rememberCoroutineScope()
     var servings by remember(recipe.id) { mutableIntStateOf(recipe.servings) }
     var have by remember(recipe.id) { mutableStateOf(setOf<Int>()) }
     var mode by remember { mutableStateOf<String?>(null) }
@@ -168,7 +170,8 @@ fun RecipeDetailScreen(onBack: () -> Unit, onMessage: (String) -> Unit, viewMode
                             Text("${recipe.nutrition.calories.roundToInt()} ккал", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         val p = macroPalette()
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (recipe.nutrition.incomplete) Text("БЖУ указаны не полностью.")
+                        else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             MacroTile("Белки", recipe.nutrition.protein, p.protein, Modifier.weight(1f))
                             MacroTile("Жиры", recipe.nutrition.fat, p.fat, Modifier.weight(1f))
                             MacroTile("Углеводы", recipe.nutrition.carbs, p.carbs, Modifier.weight(1f))
@@ -239,12 +242,10 @@ fun RecipeDetailScreen(onBack: () -> Unit, onMessage: (String) -> Unit, viewMode
 
         when (mode) {
             "cook" -> CookMode(recipe, factor, onClose = { mode = null }, onFinish = { mode = "log" })
-            "log" -> LogSheet(recipe, onDismiss = { mode = null }) { portions ->
-                scope.launch {
-                    viewModel.log(recipe, portions)
-                    mode = null
-                    onMessage("Записано: ${(recipe.nutrition.calories * portions).roundToInt()} ккал")
-                }
+            "log" -> LogSheet(recipe, servings, onDismiss = { mode = null }) { portions, grams ->
+                val saved = viewModel.log(recipe, portions, grams)
+                mode = null
+                onMessage("Записано ${saved.calories.roundToInt()} ккал")
             }
             "delete" -> NutriSheet(onDismiss = { mode = null }, title = "Удалить «${recipe.title}»?", subtitle = "Записи в дневнике останутся") {
                 DangerButton("Удалить", onClick = { viewModel.delete(recipe); mode = null; onBack(); onMessage("Рецепт удалён") }, modifier = Modifier.fillMaxWidth())
@@ -304,7 +305,7 @@ private fun Stepper(value: Double, onChange: (Double) -> Unit, step: Double, min
         }
         Text(RecipeFormat.amount(value, "шт") + suffix, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.ExtraBold,
             color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.padding(horizontal = 6.dp))
-        Surface(onClick = { onChange(minOf(30.0, value + step)) }, shape = CircleShape, color = Color.Transparent, modifier = Modifier.size(34.dp)) {
+        Surface(onClick = { onChange(value + step) }, enabled = value < 30.0, shape = CircleShape, color = Color.Transparent, modifier = Modifier.size(34.dp)) {
             Box(contentAlignment = Alignment.Center) { Icon(Icons.Rounded.Add, "Больше", Modifier.size(17.dp)) }
         }
     }
@@ -427,21 +428,70 @@ private fun CookMode(r: Recipe, factor: Double, onClose: () -> Unit, onFinish: (
 }
 
 @Composable
-private fun LogSheet(r: Recipe, onDismiss: () -> Unit, onLog: (Double) -> Unit) {
+private fun LogSheet(
+    r: Recipe,
+    cookedServings: Int,
+    onDismiss: () -> Unit,
+    onLog: suspend (Double, Double?) -> Unit
+) {
+    val scope = rememberCoroutineScope()
     var portions by remember { mutableDoubleStateOf(1.0) }
-    NutriSheet(onDismiss = onDismiss, title = "Сколько съели?") {
+    var byWeight by remember { mutableStateOf(false) }
+    var total by remember { mutableStateOf("") }
+    var eaten by remember { mutableStateOf("") }
+    var writing by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
+    val grams = parsePortionNumber(eaten)
+    val count = if (byWeight) RecipeFormat.portionsForWeight(
+        cookedServings, parsePortionNumber(total) ?: 0.0, grams ?: 0.0
+    ) else portions
+    NutriSheet(onDismiss = { if (!writing) onDismiss() }, title = "Сколько съели?") {
+        TextAction(if (byWeight) "Указать порциями" else "Указать по весу", { byWeight = !byWeight }, enabled = !writing)
+        if (byWeight) {
+            Text("Готовое блюдо без посуды · $cookedServings порц. Количество меняется в списке ингредиентов.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                val keyboard = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                NutriTextField(total, { total = it }, Modifier.weight(1f), label = "Всё блюдо, г",
+                    enabled = !writing, singleLine = true, keyboardOptions = keyboard)
+                NutriTextField(eaten, { eaten = it }, Modifier.weight(1f), label = "Съели, г",
+                    enabled = !writing, singleLine = true, keyboardOptions = keyboard)
+            }
+            if (count == null && total.isNotBlank() && eaten.isNotBlank()) {
+                Text("Оба веса должны быть больше нуля. Порция не может быть больше всего блюда.",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+            Spacer(Modifier.height(10.dp))
+        }
         FreshCard(Modifier.fillMaxWidth()) {
             Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("${r.emoji} Порции", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+                    Text(if (byWeight) "Ваша порция" else "${r.emoji} Порции", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
                     val n = r.nutrition
-                    Text("${(n.calories * portions).roundToInt()} ккал · Б ${(n.protein * portions).roundToInt()} Ж ${(n.fat * portions).roundToInt()} У ${(n.carbs * portions).roundToInt()}",
+                    if (count != null) Text("${(n.calories * count).roundToInt()} ккал · " +
+                        if (n.incomplete) "БЖУ указаны не полностью." else "Б ${(n.protein * count).roundToInt()} Ж ${(n.fat * count).roundToInt()} У ${(n.carbs * count).roundToInt()}",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                Stepper(portions, onChange = { portions = it }, step = 0.5, min = 0.5)
+                if (!byWeight) Stepper(portions, onChange = { portions = it }, step = 0.5, min = 0.5)
             }
         }
+        if (failed) Text("Не удалось сохранить запись", color = MaterialTheme.colorScheme.error)
         Spacer(Modifier.height(16.dp))
-        GlowButton("Записать в «Сегодня»", onClick = { onLog(portions) }, modifier = Modifier.fillMaxWidth())
+        GlowButton("Записать в «Сегодня»", onClick = {
+            if (count != null && !writing) {
+                writing = true
+                scope.launch {
+                    try {
+                        onLog(count, if (byWeight) grams else null)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        failed = true
+                        writing = false
+                    }
+                }
+            }
+        }, enabled = count != null && !writing, modifier = Modifier.fillMaxWidth())
     }
 }

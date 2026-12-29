@@ -178,8 +178,11 @@ export interface RecipeIngredient {
   unit: string
   /** Примерный вес в граммах на исходное число порций. */
   grams: number | null
-  /** Калории этого ингредиента на весь рецепт. */
+  /** КБЖУ этого ингредиента на весь рецепт. У старых рецептов нет БЖУ по продуктам. */
   calories: number | null
+  protein?: number | null
+  fat?: number | null
+  carbs?: number | null
   emoji: string
   group: string
   note: string
@@ -202,7 +205,7 @@ export interface Recipe {
   ingredients: RecipeIngredient[]
   steps: RecipeStep[]
   /** КБЖУ на одну порцию. */
-  nutrition: { calories: number; protein: number; fat: number; carbs: number }
+  nutrition: { calories: number; protein: number; fat: number; carbs: number; incomplete?: boolean }
   tips: string[]
   source: { kind: RecipeSourceKind; url: string; author: string }
   favorite: boolean

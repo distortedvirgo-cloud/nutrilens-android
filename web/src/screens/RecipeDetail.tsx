@@ -3,7 +3,8 @@
 // режим с таймером, экран не гаснет) и «В дневник».
 import { useEffect, useRef, useState } from 'react'
 import { deleteRecipe, getRecipe, putRecipe, type Recipe, type RecipeIngredient } from '../data/db'
-import { CATEGORY_LABEL, DIFFICULTY_LABEL, formatAmount, ingredientAmount, logRecipe, shoppingText } from '../data/recipes'
+import { amount, parseAmount } from '../data/mealPortion'
+import { CATEGORY_LABEL, DIFFICULTY_LABEL, formatAmount, ingredientAmount, logRecipe, portionsForWeight, shoppingText } from '../data/recipes'
 import { Sheet, useData, useSheetClose, useToast } from '../ui/kit'
 import { IcCheck, IcChef, IcChevronL, IcClock, IcClose, IcFlame, IcHeart, IcLink, IcMinus, IcPause, IcPlay, IcPlus, IcShare, IcTrash, IcUsers } from '../ui/icons'
 import { Cover } from './Recipes'
@@ -71,20 +72,21 @@ export function RecipeDetail({ id, onBack }: { id: string; onBack: () => void })
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 10 }}>
           <Stat icon={<IcClock size={18} />} v={r.totalMinutes ? `${r.totalMinutes} мин` : '—'} l="время" />
-          <Stat icon={<IcFlame size={18} />} v={`${r.nutrition.calories}`} l="ккал / порц." />
+          <Stat icon={<IcFlame size={18} />} v={`${Math.round(r.nutrition.calories)}`} l="ккал / порц." />
           <Stat icon={<IcChef size={18} />} v={DIFFICULTY_LABEL[r.difficulty]} l="сложность" />
         </div>
 
         <div className="card pad-16 col gap-12">
           <div className="row between">
             <div className="title">На одну порцию</div>
-            <span className="label num">{r.nutrition.calories} ккал</span>
+            <span className="label num">{Math.round(r.nutrition.calories)} ккал</span>
           </div>
+          {r.nutrition.incomplete ? <div className="small">БЖУ указаны не полностью.</div> :
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
             <Macro label="Белки" v={r.nutrition.protein} color="var(--protein)" />
             <Macro label="Жиры" v={r.nutrition.fat} color="var(--fat)" />
             <Macro label="Углеводы" v={r.nutrition.carbs} color="var(--carbs)" />
-          </div>
+          </div>}
         </div>
 
         <div className="col gap-12">
@@ -141,7 +143,7 @@ export function RecipeDetail({ id, onBack }: { id: string; onBack: () => void })
       </div>
 
       {mode === 'cook' && <CookMode r={r} factor={factor} onClose={() => setMode(null)} onFinish={() => setMode('log')} />}
-      {mode === 'log' && <Sheet label="Записать в дневник" onClose={() => setMode(null)}><LogForm r={r} /></Sheet>}
+      {mode === 'log' && <Sheet label="Записать в дневник" onClose={() => setMode(null)}><LogForm r={r} cookedServings={n} /></Sheet>}
       {mode === 'delete' && (
         <Sheet label="Удалить рецепт" onClose={() => setMode(null)}>
           <DeleteForm r={r} onDeleted={() => { onBack(); toast('Рецепт удалён', { label: 'Вернуть', run: () => putRecipe(r) }) }} />
@@ -167,7 +169,7 @@ const Stat = ({ icon, v, l }: { icon: React.ReactNode; v: string; l: string }) =
 
 const Macro = ({ label, v, color }: { label: string; v: number; color: string }) => (
   <div className="col" style={{ padding: '10px 0', borderRadius: 16, alignItems: 'center', background: `color-mix(in srgb, ${color} 14%, transparent)` }}>
-    <span className="h2 num" style={{ color }}>{v} г</span>
+    <span className="h2 num" style={{ color }}>{amount(v)} г</span>
     <span className="label">{label}</span>
   </div>
 )
@@ -272,24 +274,56 @@ function CookMode({ r, factor, onClose, onFinish }: { r: Recipe; factor: number;
   )
 }
 
-function LogForm({ r }: { r: Recipe }) {
+function LogForm({ r, cookedServings }: { r: Recipe; cookedServings: number }) {
   const close = useSheetClose()
   const toast = useToast()
   const [portions, setPortions] = useState(1)
+  const [byWeight, setByWeight] = useState(false)
+  const [total, setTotal] = useState('')
+  const [eaten, setEaten] = useState('')
+  const [saving, setSaving] = useState(false)
+  const grams = parseAmount(eaten)
+  const count = byWeight ? portionsForWeight(cookedServings, parseAmount(total) ?? 0, grams ?? 0) : portions
   return (
     <div className="col gap-16">
       <div className="h1">Сколько съел?</div>
+      <button className="btn btn-soft full" disabled={saving} onClick={() => setByWeight(!byWeight)}>
+        {byWeight ? 'Указать порциями' : 'Указать по весу'}
+      </button>
+      {byWeight && <>
+        <div className="small">Готовое блюдо без посуды · {cookedServings} порц. Количество меняется в списке ингредиентов.</div>
+        <div className="row gap-10">
+          <label className="grow" style={{ minWidth: 0 }}>
+            <span className="field-label">Всё блюдо, г</span>
+            <input className="field num" inputMode="decimal" value={total} onChange={e => setTotal(e.target.value)} disabled={saving} />
+          </label>
+          <label className="grow" style={{ minWidth: 0 }}>
+            <span className="field-label">Съел, г</span>
+            <input className="field num" inputMode="decimal" value={eaten} onChange={e => setEaten(e.target.value)} disabled={saving} />
+          </label>
+        </div>
+        {count == null && total && eaten && <div className="small" role="alert">
+          Оба веса должны быть больше нуля. Порция не может быть больше всего блюда.
+        </div>}
+      </>}
       <div className="row between card pad-16">
         <div className="col">
-          <span className="title">{r.emoji} Порции</span>
-          <span className="small num">{Math.round(r.nutrition.calories * portions)} ккал · Б {Math.round(r.nutrition.protein * portions)} Ж {Math.round(r.nutrition.fat * portions)} У {Math.round(r.nutrition.carbs * portions)}</span>
+          <span className="title">{byWeight ? 'Твоя порция' : `${r.emoji} Порции`}</span>
+          {count != null && <span className="small num">{Math.round(r.nutrition.calories * count)} ккал · {r.nutrition.incomplete ? 'БЖУ указаны не полностью.' : <>Б {Math.round(r.nutrition.protein * count)} Ж {Math.round(r.nutrition.fat * count)} У {Math.round(r.nutrition.carbs * count)}</>}</span>}
         </div>
-        <Stepper value={portions} onChange={setPortions} step={0.5} min={0.5} />
+        {!byWeight && <Stepper value={portions} onChange={setPortions} step={0.5} min={0.5} />}
       </div>
-      <button className="btn btn-brand full" onClick={async () => {
-        await logRecipe(r, portions)
-        close()
-        toast(`Записано: ${Math.round(r.nutrition.calories * portions)} ккал`)
+      <button className="btn btn-brand full" disabled={count == null || saving} onClick={async () => {
+        if (count == null || saving) return
+        setSaving(true)
+        try {
+          const meal = await logRecipe(r, count, byWeight ? grams ?? undefined : undefined)
+          close()
+          toast(`Записано ${Math.round(meal.calories)} ккал`)
+        } catch {
+          setSaving(false)
+          toast('Не удалось сохранить запись')
+        }
       }}>Записать в «Сегодня»</button>
     </div>
   )
