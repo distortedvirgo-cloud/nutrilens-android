@@ -19,7 +19,7 @@ export const SIGNAL_COLOR: Record<Signal, string> = { green: '#1FA463', yellow: 
 export const LEVEL_COLOR: Record<ScoreLevel, string> = {
   good: '#1FA463', medium: 'var(--gold)', low: 'var(--warn-to)', pending: 'var(--primary)', none: 'var(--surface-high)'
 }
-const SIGNAL_TITLE: Record<Signal, string> = { green: 'Мышцы под защитой', yellow: 'Мышцам — внимание', red: 'Мышцы под угрозой' }
+const SIGNAL_TITLE: Record<Signal, string> = { green: 'Достаточно белка и силовых', yellow: 'На что обратить внимание', red: 'Проверь питание и восстановление' }
 
 const M_GEN = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря']
 export const dayMonth = (s: string) => { const d = parseIso(s); return `${d.getDate()} ${M_GEN[d.getMonth()]}` }
@@ -195,6 +195,8 @@ export function CheckinResult({ c, onDone }: { c: CheckIn; onDone?: () => void }
   const close = useSheetClose()
   const end = addIsoDays(c.date, -1)
   const n = c.periodDays
+  const sparse = c.diaryDays < Math.ceil(5 * n / 7)
+  const signalColor = sparse ? 'var(--text-3)' : SIGNAL_COLOR[c.signal]
   return (
     <div className="col gap-14">
       <div>
@@ -220,7 +222,7 @@ export function CheckinResult({ c, onDone }: { c: CheckIn; onDone?: () => void }
         </div>
         {c.fatPercent != null && (
           <div className="small num">
-            Жир {fmt1(c.fatPercent)}%{c.fatChange != null ? ` · ${signed(c.fatChange, '%')} с прошлого замера` : ''}
+            Жир {fmt1(c.fatPercent)}%{c.fatChange != null ? ` · ${signed(c.fatChange, ' п. п.')} с предыдущего сопоставимого замера` : ''}
           </div>
         )}
       </div>
@@ -243,11 +245,11 @@ export function CheckinResult({ c, onDone }: { c: CheckIn; onDone?: () => void }
           : 'Хороший день — калории от −10% до +5% плана и белок от 90% нормы.'}
       </div>
 
-      <div className="row gap-12" style={{ padding: 14, borderRadius: 18, alignItems: 'flex-start', background: `color-mix(in srgb, ${SIGNAL_COLOR[c.signal]} 12%, transparent)` }}>
-        <span style={{ width: 14, height: 14, borderRadius: 7, background: SIGNAL_COLOR[c.signal], flex: 'none', marginTop: 3 }} aria-hidden="true" />
+      <div className="row gap-12" style={{ padding: 14, borderRadius: 18, alignItems: 'flex-start', background: `color-mix(in srgb, ${signalColor} 12%, transparent)` }}>
+        <span style={{ width: 14, height: 14, borderRadius: 7, background: signalColor, flex: 'none', marginTop: 3 }} aria-hidden="true" />
         <span className="col gap-4">
-          <span className="title">{SIGNAL_TITLE[c.signal]}</span>
-          <span className="small" style={{ color: 'var(--text)' }}>{c.signalText}</span>
+          <span className="title">{sparse ? 'Мало данных за неделю' : SIGNAL_TITLE[c.signal]}</span>
+          <span className="small" style={{ color: 'var(--text)' }}>{sparse ? 'Для оценки нужны записи о питании и силовых тренировках. Пропущенные дни не считаем недобором белка.' : c.signalText}</span>
         </span>
       </div>
 

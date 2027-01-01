@@ -46,6 +46,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.nutrilens.app.data.BodyComposition
 import com.nutrilens.app.data.BodyMeasurementEntity
 import com.nutrilens.app.data.CheckInEntity
+import com.nutrilens.app.insights.CheckInPlanner
 import com.nutrilens.app.data.FatBurnPlanSync
 import com.nutrilens.app.data.NutriLensDatabase
 import com.nutrilens.app.data.SettingsEntity
@@ -211,6 +212,9 @@ private fun signalColor(signal: String): Color {
         else -> c.success
     }
 }
+
+private val CheckInEntity.sparseDiary: Boolean
+    get() = diaryDays < CheckInPlanner.scaled(5, periodDays)
 
 private fun signalLabel(signal: String): String = when (signal) {
     "red" -> "красный"
@@ -492,7 +496,7 @@ fun CheckInResultContent(c: CheckInEntity) {
         if (expanded) {
             // Вес — по тренду: скачки воды не должны решать, удалась ли неделя.
             TonalSection(color = MaterialTheme.colorScheme.secondary) {
-                TinyLabel("Вес по тренду", color = MaterialTheme.colorScheme.secondary)
+                TinyLabel(if (c.trendWeight != null) "Вес по тренду" else "Вес на чек-ине", color = MaterialTheme.colorScheme.secondary)
                 Spacer(Modifier.height(2.dp))
                 Row(verticalAlignment = Alignment.Bottom) {
                     DisplayNumber(BodyComposition.fmt1(c.trendWeight ?: c.weight), size = 30, color = MaterialTheme.colorScheme.onSurface)
@@ -520,7 +524,7 @@ fun CheckInResultContent(c: CheckInEntity) {
                 val fatChange = c.fatChange
                 if (fat != null) {
                     Text(
-                        "Жир ${BodyComposition.fmt1(fat)}%" + (fatChange?.let { " (${signed(it)} п.п. с прошлого замера)" } ?: ""),
+                        "Жир ${BodyComposition.fmt1(fat)}%" + (fatChange?.let { " (${signed(it)} п. п. с предыдущего сопоставимого замера)" } ?: ""),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -552,19 +556,25 @@ fun CheckInResultContent(c: CheckInEntity) {
             )
 
             // Сигнал сохранения мышц — без данных силы, по трём простым признакам.
-            val sColor = signalColor(c.muscleSignal)
+            val sparse = c.sparseDiary && c.strengthSignal != "red"
+            val sColor = if (sparse) MaterialTheme.colorScheme.outline else signalColor(c.muscleSignal)
             TonalSection(color = sColor) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    SignalDot(c.muscleSignal)
-                    Spacer(Modifier.width(8.dp))
+                    if (!sparse) {
+                        SignalDot(c.muscleSignal)
+                        Spacer(Modifier.width(8.dp))
+                    }
                     Text(
-                        "Мышцы: ${signalLabel(c.muscleSignal)}",
+                        if (sparse) "Мало данных за неделю" else "Поддержка мышц · ${signalLabel(c.muscleSignal)}",
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                 }
                 Spacer(Modifier.height(4.dp))
-                Text(c.signalNote, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
+                Text(
+                    if (sparse) "Для оценки нужны записи о питании и силовых тренировках. Пропущенные дни не считаем недобором белка." else c.signalNote,
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface
+                )
             }
 
             StrengthSection(c)
@@ -729,7 +739,7 @@ private fun liftLine(l: StrengthCheck.Lift): String {
 
 /**
  * Одна фраза итога недели: что с весом и что с мышцами. Пример: «−0,5 кг за неделю,
- * сила держится — уходит жир».
+ * силовые показатели стабильны».
  */
 private fun checkInHeadline(c: CheckInEntity): String {
     val change = c.trendChangeKg
@@ -740,10 +750,11 @@ private fun checkInHeadline(c: CheckInEntity): String {
         else -> "Вес на месте"
     }
     val muscles = when {
-        c.strengthSignal == "green" -> "сила держится — уходит жир"
+        c.strengthSignal == "green" -> "силовые показатели стабильны"
+        c.sparseDiary && c.strengthSignal != "red" -> "мало записей для оценки"
         c.strengthSignal == "red" || c.muscleSignal == "red" -> "мышцам нужна поддержка"
         c.strengthSignal == "yellow" || c.muscleSignal == "yellow" -> "мышцам — чуть больше внимания"
-        else -> "мышцы под защитой"
+        else -> "нормы белка и силовых выполнены"
     }
     return "$weight, $muscles"
 }

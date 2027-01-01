@@ -128,19 +128,21 @@ object CheckInPlanner {
         val proteinGood = proteinDays >= proteinNeeded
         val paceOk = weeklyLossPercent == null || weeklyLossPercent <= 1.0
         val fails = listOf(workoutsOk, proteinGood, paceOk).count { !it }
+        val diaryComplete = logged.size >= diaryNeeded
         val signal = when {
+            !diaryComplete -> FatBurnPlanner.MuscleSignal.YELLOW
             fails == 0 -> FatBurnPlanner.MuscleSignal.GREEN
             fails == 1 -> FatBurnPlanner.MuscleSignal.YELLOW
             else -> FatBurnPlanner.MuscleSignal.RED
         }
         // Одна простая фраза — что поправить в первую очередь.
         val signalNote = when {
+            !diaryComplete -> "По неполному дневнику нельзя оценить питание и нагрузку. Отмечай приёмы пищи и силовые тренировки."
             !workoutsOk -> "Чтобы тело держалось за мышцы, нужно $workoutGoal ${plural(workoutGoal, "силовая", "силовые", "силовых")} за период — добавь ещё ${workoutGoal - workouts}"
             !proteinGood -> "Добирай белок: хотя бы $proteinNeeded ${plural(proteinNeeded, "день", "дня", "дней")} с 90% нормы и выше"
-            !paceOk -> "Вес уходит слишком быстро — так уходят и мышцы, план добавит калорий"
-            else -> "Мышцы под защитой: силовые, белок и спокойный темп"
+            !paceOk -> "Вес снижается быстрее 1% в неделю. Стоит проверить питание и восстановление"
+            else -> "По записям белка и силовых достаточно для текущего плана"
         }
-        val diaryComplete = logged.size >= diaryNeeded
         val triedPlan = FatBurnPlanner.caloriesOnPlan(
             logged.map { FatBurnPlanner.DayValue(it.date, it.kcal, it.goal) }, planCalories, diaryNeeded
         )

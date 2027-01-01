@@ -145,6 +145,16 @@ class CutCalibrationTest {
         }
     }
 
+    @Test fun missingDiaryIsNotEvidenceOfProteinDeficiencyOrMuscleLoss() {
+        val review = CheckInPlanner.review(emptyList(), 7, 2150.0, 150.0, 2, null)
+        assertEquals(FatBurnPlanner.MuscleSignal.YELLOW, review.signal)
+        assertTrue(review.signalNote.contains("неполному дневнику"))
+        val complete = CheckInPlanner.review((1L..7L).map {
+            CheckInPlanner.Day(today.minusDays(it), 2100.0, 60.0, false)
+        }, 7, 2150.0, 150.0, 2, null)
+        assertEquals(FatBurnPlanner.MuscleSignal.RED, complete.signal)
+    }
+
     private fun planInput() = FatBurnPlanner.Input(
         male = true, heightCm = null, weightKg = 82.0,
         weights = weights, dailyCalories = emptyList(),

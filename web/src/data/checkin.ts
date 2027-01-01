@@ -326,10 +326,12 @@ export function buildCheckin(input: CheckinInput): CheckinResult {
   const fails: string[] = []
   if (workouts < workoutNeed) fails.push(`силовых ${workouts} из ${workoutNeed} — мышцам нужен повод оставаться`)
   if (proteinDays < proteinNeed) fails.push(`белка хватало ${dn(proteinDays)} из ${n} — добирай до ${prevPlan.protein} г`)
-  if (fast) fails.push('вес уходит быстрее 1% в неделю — так уходят и мышцы')
-  const signal: Signal = fails.length === 0 ? 'green' : fails.length === 1 ? 'yellow' : 'red'
-  const signalText = signal === 'green'
-    ? 'Мышцы под защитой: силовые, белок и темп — в норме.'
+  if (fast) fails.push('вес снижается быстрее 1% в неделю, стоит проверить питание и восстановление')
+  const signal: Signal = !diaryComplete ? 'yellow' : fails.length === 0 ? 'green' : fails.length === 1 ? 'yellow' : 'red'
+  const signalText = !diaryComplete
+    ? 'По неполному дневнику нельзя оценить питание и нагрузку. Отмечай приёмы пищи и силовые тренировки.'
+    : signal === 'green'
+    ? 'По записям белка и силовых достаточно для текущего плана.'
     : `${fails.join('; ')}.`.replace(/^./, (c) => c.toUpperCase())
 
   // 5. Новый план. Расход и БЖУ — тем же планировщиком; калории — по правилам чек-ина (3.28).
