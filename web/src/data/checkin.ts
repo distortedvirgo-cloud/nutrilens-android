@@ -89,10 +89,39 @@ export function trendByCount(points: { date: string; value: number }[], alpha = 
   return out
 }
 
-/** Худший из двух последних замеров — подтверждение цели (null — замеров меньше двух). */
-export function fatConfirm(points: { date: string; value: number }[]): number | null {
-  const t = trendByCount(points)
-  return t.length >= 2 ? Math.max(t.at(-1)!.raw, t.at(-2)!.raw) : null
+/** Отдельно проверяем вес и процент жира. Привес сам по себе ничего не
+ * говорит о том, сколько изменилось жировой массы. Первый день — день возврата. */
+export function bodyEvidence(
+  today: string,
+  weights: PlanInput['weights'],
+  measurements: { date: string; fatPercent: number }[],
+  phaseStart?: string | null,
+  resumedAt?: string
+) {
+  const afterWater = resumedAt ? addIsoDays(resumedAt, 2) : null
+  const clean = (date: string) => date <= today && (!afterWater || date >= afterWater)
+  const weightStart = addIsoDays(today, -90)
+  const validWeights = [...new Map(weights.filter(w => clean(w.date) && w.date >= weightStart && w.weight >= 30 && w.weight <= 300)
+    .map(w => [w.date, w])).values()].sort((a, b) => a.date.localeCompare(b.date))
+  const weightReady = !resumedAt || (validWeights.length >= 3 &&
+    daysBetween(validWeights[0].date, validWeights.at(-1)!.date) >= 4 &&
+    daysBetween(validWeights.at(-1)!.date, today) <= 7)
+  const trend = trendSeries(validWeights.map(w => ({ date: w.date, value: w.weight })))
+  const windowStart = addIsoDays(today, -20)
+  const points = trendByCount(measurements
+    .filter(m => clean(m.date) && m.date >= windowStart && (!phaseStart || m.date >= phaseStart) &&
+      m.fatPercent >= 3 && m.fatPercent <= 60)
+    .map(m => ({ date: m.date, value: m.fatPercent })))
+  const last = points.at(-1)
+  const earlier = last && trendAt(points, addIsoDays(last.date, -3))
+  const fresh = last && daysBetween(last.date, today) <= 7
+  const confirmed = fresh && earlier && Math.abs(last.raw - earlier.raw) <= 2
+  return {
+    weights: validWeights, weightReady, points, last, earlier,
+    weight: weightReady ? trend.at(-1)?.value ?? null : null,
+    trendFat: confirmed && weightReady ? last.value : null,
+    confirmFat: confirmed ? Math.max(last.raw, earlier.raw) : null
+  }
 }
 
 /** Последняя точка тренда не позже даты. */
@@ -218,7 +247,7 @@ export interface CheckinInput {
   stepGoal?: number
   /** Взвешивания с запасом до начала периода — чтобы тренд успел «разогреться». */
   weights: { date: string; weight: number }[]
-  measurements: { date: string; fatPercent: number }[]
+  body?: ReturnType<typeof bodyEvidence>
   workoutGoal: number
   /** Прошлый чек-ин; null — первый. */
   prev: CheckIn | null
@@ -226,6 +255,7 @@ export interface CheckinInput {
   /** Начало текущего этапа и идёт ли блок дефицита (3.28): темп — только внутри этапа. */
   phaseStart?: string | null
   inBlock?: boolean
+  rawWeight?: number
 }
 
 export interface CheckinResult { checkin: CheckIn; plan: FatPlan; breakNote: boolean }
@@ -280,13 +310,16 @@ export function buildCheckin(input: CheckinInput): CheckinResult {
   const series = trendSeries(input.weights.map((w) => ({ date: w.date, value: w.weight })))
   const trendNow = trendAt(series, today)
   const ch = trendChange(series, start, today)
-  const rate = ch?.pctPerWeek ?? null
+  const phaseDays = input.phaseStart ? daysBetween(input.phaseStart, today) : null
+  const early = phaseDays != null && phaseDays < PLAN.earlyPhaseDays
+  const rate = early ? null : ch?.pctPerWeek ?? null
   const fast = rate != null && rate > CHECKIN.fast
 
-  // 3. Процент жира: изменение между двумя последними замерами.
-  const ms = [...input.measurements].sort((a, b) => a.date.localeCompare(b.date))
-  const lastM = ms.at(-1) ?? null
-  const fatChange = ms.length >= 2 ? lastM!.fatPercent - ms.at(-2)!.fatPercent : null
+  // 3. Одна и та же пара не должна давать повторную дельту на следующей неделе.
+  const body = input.body
+  const lastM = body?.last && body.last.date >= start ? body.last : null
+  const fatChange = lastM && body?.earlier && body.confirmFat != null && (!prev || lastM.date > prev.date)
+    ? lastM.raw - body.earlier.raw : null
 
   // 4. Сигнал «мышцы целы»: данных о весах на штанге нет, поэтому по косвенным —
   // силовые, белок и не слишком быстрый темп. Каждый провал — шаг к красному.
@@ -306,8 +339,6 @@ export function buildCheckin(input: CheckinInput): CheckinResult {
   // Вес стоит — значит, план уже около расхода; ниже плана «поддержку» не называем.
   const maintenance = Math.round(Math.max(base.tdee, prevPlan.calories) / 10) * 10
   // Темп для решений — только внутри этапа (без первых дней воды); первые 15 дней блока не оцениваем.
-  const phaseDays = input.phaseStart ? daysBetween(input.phaseStart, today) : null
-  const early = !!input.inBlock && phaseDays != null && phaseDays < PLAN.earlyPhaseDays
   const decisionRate = early ? null : phaseRate({ ...input.plan, phaseStart: input.phaseStart ?? null }) ?? rate
   const canReduce = tested && base.actualRate != null
   const flat = canReduce && decisionRate != null && decisionRate < CHECKIN.flat
@@ -335,7 +366,7 @@ export function buildCheckin(input: CheckinInput): CheckinResult {
   }
   if (!diaryComplete) {
     keep = true
-    note = `Дневник заполнен ${diaryDays} из ${n} дней — по таким данным легко ошибиться, поэтому план не трогаю.`
+    note = `Дневник заполнен ${diaryDays} из ${n} дней — по таким данным легко ошибиться, поэтому калории не меняю.`
   } else if (signal === 'red' && redWeeks >= CHECKIN.redStopWeeks) {
     keep = true
     note = `Сигнал мышц красный ${redWeeks}-ю неделю — прибавки калорий тут не помогут. Добери белок и силовые; если сейчас не до этого — поставь программу на паузу.`
@@ -344,9 +375,9 @@ export function buildCheckin(input: CheckinInput): CheckinResult {
   } else if (hungry2) {
     boost(CHECKIN.hungerKcal, (d) => `+${d} ккал: ты вторую неделю очень голоден — так долго не продержаться, сделаем дефицит мягче.`)
   } else if (early) {
-    note = 'Начало этапа: вес гуляет из-за воды и гликогена — темп оценю с третьей недели, план без изменений.'
+    note = 'В начале этапа вес меняется из-за воды и гликогена — темп оценю с третьей недели, калории без изменений.'
   } else if (decisionRate == null) {
-    note = 'Взвешиваний пока мало, чтобы увидеть тренд, — план без изменений. Взвешивайся 3–4 раза в неделю, утром.'
+    note = 'Взвешиваний пока мало, чтобы увидеть тренд, — калории без изменений. Взвешивайся 3–4 раза в неделю, утром.'
   } else if (decisionRate > CHECKIN.fast) {
     boost(CHECKIN.fastKcal, (d) => `Вес уходит быстро (${f1(decisionRate)}% в неделю) — +${d} ккал, чтобы уходил жир, а не мышцы.`)
   } else if (slow && !tested) {
@@ -366,17 +397,20 @@ export function buildCheckin(input: CheckinInput): CheckinResult {
   } else if (slow) {
     note = `Темп ${f1(avgRate!)}% в неделю при цели ${f1(base.targetRate)}% — если так же через неделю, чуть снижу калории.`
   } else {
-    note = `Темп ${f1(decisionRate)}% в неделю при цели ${f1(base.targetRate)}% — план без изменений.`
+    note = `Темп ${f1(decisionRate)}% в неделю при цели ${f1(base.targetRate)}% — калории без изменений.`
   }
 
   let plan: FatPlan
   const nextDate = addIsoDays(today, 7)
-  if (keep) {
+  if (keep && !(body?.weightReady && fatChange != null) && prevPlan.calories >= floor) {
     plan = { ...base, ...macros(prevPlan), note, date: today, nextDate }
   } else {
     // Шаг — не больше ±150 за раз; пол важнее шага.
     let calories = Math.max(prevPlan.calories - PLAN.maxStep, Math.min(prevPlan.calories + PLAN.maxStep, prevPlan.calories + delta))
-    calories = Math.max(calories, floor)
+    if (calories < floor) {
+      note = `Нижняя граница по текущим замерам — ${floor} ккал. Ниже неё калории не снижаю.`
+      calories = floor
+    }
     const m = macrosFor(calories, input.plan.weight, input.plan.fatPercent ?? (input.plan.female ? 32 : 25))
     plan = { ...base, calories, ...m, note, date: today, nextDate }
   }
@@ -399,18 +433,18 @@ export function buildCheckin(input: CheckinInput): CheckinResult {
     date: today,
     periodStart: start,
     periodDays: n,
-    weight: input.plan.weight,
+    weight: input.rawWeight ?? input.plan.weight,
     trendWeight: Math.round((trendNow?.value ?? input.plan.weight) * 10) / 10,
     trendChangeKg: ch ? Math.round(ch.kg * 100) / 100 : null,
     ratePerWeek: rate == null ? null : Math.round(rate * 100) / 100,
-    fatPercent: lastM?.fatPercent ?? null,
+    fatPercent: lastM?.raw ?? null,
     fatChange: fatChange == null ? null : Math.round(fatChange * 10) / 10,
     ...ratings,
     diaryDays, goodDays, avgScore, proteinDays, workouts, workoutGoal: workoutNeed,
     signal, signalText, flatWeeks,
     redWeeks,
     decisionRate: !canReduce || decisionRate == null ? null : Math.round(decisionRate * 100) / 100,
-    sinceCut: delta < 0 && !keep ? 1 : Math.min(99, sinceCut + 1),
+    sinceCut: plan.calories < prevPlan.calories ? 1 : Math.min(99, sinceCut + 1),
     planBefore: macros(prevPlan),
     planAfter: macros(plan),
     note, action

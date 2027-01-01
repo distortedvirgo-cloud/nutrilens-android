@@ -217,6 +217,12 @@ object FatBurnPlanner {
     /** Достаточно ли данных за окно — без расчёта плана (для подсказок в UI). */
     fun dataStatus(input: Input): DataStatus = window(input).status
 
+    /** После паузы шаг ограничен относительно прежнего дефицита, а не поддержания. */
+    fun resumePlan(input: Input, priorCalories: Double?): Plan {
+        val base = compute(input.copy(previousCalories = priorCalories, previousDate = null))
+        return base.copy(note = "Вернулись к плану по данным до паузы. Уточню его на чек-ине по новым замерам.")
+    }
+
     fun compute(input: Input): Plan {
         val w = input.weightKg
         val assumedFat = input.fatPercent == null
@@ -342,7 +348,8 @@ object FatBurnPlanner {
         /** Прошлых чек-инов подряд с красным сигналом мышц. */
         val previousRedWeeks: Int = 0,
         /** Темп, по которому решал прошлый чек-ин этого этапа; null — не было. */
-        val previousRatePercent: Double? = null
+        val previousRatePercent: Double? = null,
+        val refreshMacros: Boolean = false
     )
 
     data class CheckInPlan(
@@ -401,16 +408,19 @@ object FatBurnPlanner {
 
         fun result(plan: Plan, changed: Boolean) = CheckInPlan(plan, changed, rate.takeIf { canReduce && !ctx.waterPhase }, flatWeeks, slowWeeks, redWeeks)
 
-        fun keep(note: String): CheckInPlan = result(
-            base.copy(
-                calories = prev,
-                protein = ctx.previousProtein ?: base.protein,
-                fat = ctx.previousFat ?: base.fat,
-                carbs = ctx.previousCarbs ?: base.carbs,
-                note = note
-            ),
-            changed = false
-        )
+        fun keep(note: String): CheckInPlan {
+            val calories = maxOf(prev, base.floor)
+            val refresh = ctx.refreshMacros || calories != prev
+            val protein = if (refresh) base.protein else ctx.previousProtein ?: base.protein
+            val fat = if (refresh) base.fat else ctx.previousFat ?: base.fat
+            val carbs = if (!refresh && ctx.previousCarbs != null) ctx.previousCarbs
+                else round5((calories - protein * 4 - fat * 9) / 4).coerceAtLeast(50.0)
+            return result(
+                base.copy(calories = calories, protein = protein, fat = fat, carbs = carbs,
+                    note = if (calories > prev) "Поднял калории до нового расчётного минимума" else note),
+                changed = calories > prev
+            )
+        }
 
         fun shift(delta: Double, note: String): CheckInPlan {
             val bounded = (prev + delta).coerceIn(prev - MAX_STEP_KCAL, prev + MAX_STEP_KCAL)

@@ -1,6 +1,8 @@
 // Формулы и подсказки — дословный порт Android (insights/Insights.kt),
 // чтобы цифры и советы совпадали на обеих платформах.
 import type { Meal } from './db'
+import { macroBalance } from '../ai/mealScore'
+import { MISSING_MACROS } from './mealPortion'
 
 export interface DayTotals {
   calories: number
@@ -121,26 +123,18 @@ export function nextMealFocus(totals: DayTotals, goals: MacroGoals): [string, st
   return [`Нужны углеводы (+${left} г)`, 'Крупы, цельнозерновой хлеб, фрукты. Это энергия — особенно если впереди тренировка.']
 }
 
-export function healthScoreOf(m: Meal): number {
-  if (m.healthScore != null) return Math.max(0, Math.min(100, Math.round(m.healthScore)))
-  if (m.calories <= 0) return 50
-  const p = (m.protein * 4) / m.calories, f = (m.fat * 9) / m.calories, c = (m.carbs * 4) / m.calories
-  let s = 55
-  if (p >= 0.18 && p <= 0.42) s += 15
-  else if (p >= 0.1 && p < 0.18) s += 5
-  else if (p < 0.1 || p > 0.5) s -= 10
-  if (f > 0.45) s -= 20
-  else if (f > 0.35) s -= 8
-  else if (f < 0.25) s += 5
-  if (c > 0.7) s -= 8
-  return Math.max(5, Math.min(95, Math.round(s)))
+export function healthScoreOf(m: Meal): number | null {
+  if (m.healthScore != null && Number.isFinite(m.healthScore)) return Math.max(0, Math.min(100, Math.round(m.healthScore)))
+  if (m.aiThoughts?.includes(MISSING_MACROS)) return null
+  return macroBalance(m.calories, m)
 }
 
 export function healthLabel(score: number): string {
+  if (score >= 90) return 'Отличный состав'
   if (score >= 75) return 'Сбалансированный состав'
-  if (score >= 50) return 'Нейтральный состав'
-  if (score >= 25) return 'Плотное блюдо'
-  return 'Тяжёлое блюдо'
+  if (score >= 60) return 'Хороший состав'
+  if (score >= 40) return 'Нейтральный состав'
+  return 'Состав с ограничениями'
 }
 
 // ---------- Даты ----------

@@ -1,5 +1,6 @@
 package com.nutrilens.app.data
 
+import com.nutrilens.app.insights.CutCalibration
 import com.nutrilens.app.insights.FatBurnPlanner
 import com.nutrilens.app.insights.FatBurnProgram
 import com.nutrilens.app.insights.Trend
@@ -36,18 +37,20 @@ fun programWarnTarget(male: Boolean): Int = if (male) FatBurnProgram.WARN_TARGET
 fun fatTrendNow(measurements: List<BodyMeasurementEntity>): Double? =
     fatTrendPoints(measurements).lastOrNull()?.trend
 
-fun fatTrendPoints(measurements: List<BodyMeasurementEntity>): List<Trend.Point> = Trend.smoothByCount(
-    measurements.mapNotNull { m ->
-        runCatching { FatBurnPlanner.DayValue(LocalDate.parse(m.date), m.fatPercent) }.getOrNull()
-    }
-)
+fun fatTrendPoints(measurements: List<BodyMeasurementEntity>): List<Trend.Point> =
+    Trend.smoothByCount(fatSamples(measurements).filter { it.value in 3.0..60.0 })
 
-/**
- * Подтверждение цели (3.28): худший из двух последних замеров. Цель блока или программы
- * засчитывается, только если и тренд, и оба последних замера до неё дошли. null — замеров меньше двух.
- */
-fun fatConfirmNow(measurements: List<BodyMeasurementEntity>): Double? {
-    val pts = fatTrendPoints(measurements)
-    if (pts.size < 2) return null
-    return maxOf(pts[pts.size - 1].raw, pts[pts.size - 2].raw)
+internal fun weightSamples(weights: List<WeightEntity>) = weights.mapNotNull { w ->
+    runCatching { FatBurnPlanner.DayValue(LocalDate.parse(w.date), w.weight) }.getOrNull()
 }
+
+internal fun fatSamples(measurements: List<BodyMeasurementEntity>) = measurements.mapNotNull { m ->
+    runCatching { FatBurnPlanner.DayValue(LocalDate.parse(m.date), m.fatPercent) }.getOrNull()
+}
+
+fun calibrationStatus(
+    program: FatBurnProgram.Program?,
+    today: LocalDate,
+    weights: List<WeightEntity>,
+    measurements: List<BodyMeasurementEntity>
+): CutCalibration.Status = CutCalibration.status(program, today, weightSamples(weights), fatSamples(measurements))

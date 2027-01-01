@@ -1,0 +1,74 @@
+[
+  {
+    "input": {"name":"Курица, гречка и овощи","calories":500,"protein":35,"fat":20,"carbs":45,"balance_support":"vegetables","health_score":60,"confidence_score":4},
+    "stored":80,"shown":80,"note":"овощей"
+  },
+  {
+    "input": {"name":"Рыба с рисом и овощами","calories":600,"protein":26,"fat":32,"carbs":52,"balance_support":"vegetables","health_score":70},
+    "stored":81,"shown":81,"note":"овощей"
+  },
+  {
+    "input": {"name":"Йогурт с ягодами","calories":166,"protein":13,"fat":6,"carbs":15,"balance_support":"fruit","health_score":72},
+    "stored":84,"shown":84,"note":"фруктов или ягод"
+  },
+  {
+    "input": {"name":"Салат с чечевицей","calories":350,"protein":17,"fat":10,"carbs":48,"balance_support":"legumes","health_score":78},
+    "stored":86,"shown":86,"note":"бобовых"
+  },
+  {
+    "input": {"name":"Большая порция курицы, гречки и овощей","calories":1000,"protein":70,"fat":40,"carbs":90,"balance_support":"vegetables","health_score":60},
+    "stored":80,"shown":80
+  },
+  {
+    "input": {"name":"Рыба с овощами и рисом","calories":500,"protein":35,"fat":20,"carbs":45,"balance_support":"vegetables","health_score":100,"health_note":"Белок из рыбы и клетчатка из овощей."},
+    "stored":100,"shown":100,"note":"Белок из рыбы"
+  },
+  {
+    "input": {"name":"Яблоко на перекус","calories":85,"protein":0.4,"fat":0.3,"carbs":20,"balance_support":"fruit","health_score":92},
+    "stored":92,"shown":92
+  },
+  {
+    "input": {"name":"Бургер с листом салата","calories":500,"protein":35,"fat":20,"carbs":45,"balance_support":"none","health_score":63,"health_note":"Много соли в соусе."},
+    "stored":63,"shown":63,"note":"Много соли"
+  },
+  {
+    "input": {"name":"Пицца с овощами","calories":500,"protein":35,"fat":20,"carbs":45,"health_score":63},
+    "stored":63,"shown":63
+  },
+  {
+    "input": {"name":"Овощи во фритюре","calories":500,"protein":35,"fat":20,"carbs":45,"balance_support":"vegetables","health_score":40},
+    "stored":40,"shown":40
+  },
+  {
+    "input": {"name":"Сладкий напиток с ягодами","calories":240,"protein":0,"fat":0,"carbs":60,"balance_support":"fruit","health_score":55},
+    "stored":55,"shown":55
+  },
+  {
+    "input": {"name":"Неполный состав","calories":500,"protein":35,"fat":20,"balance_support":"vegetables","health_score":63},
+    "stored":63,"shown":63
+  },
+  {
+    "input": {"name":"Калории расходятся с БЖУ","calories":900,"protein":35,"fat":20,"carbs":45,"balance_support":"vegetables","health_score":63},
+    "stored":63,"shown":63
+  },
+  {
+    "input": {"name":"Итог расходится с разбивкой","calories":500,"protein":35,"fat":20,"carbs":45,"items":[{"name":"салат","calories":120}],"balance_support":"vegetables","health_score":63},
+    "stored":63,"shown":63
+  },
+  {
+    "input": {"name":"Домашний обед","calories":500,"protein":35,"fat":20,"carbs":45},
+    "stored":null,"shown":90
+  },
+  {
+    "input": {"name":"Домашний обед, половина","calories":250,"protein":17.5,"fat":10,"carbs":22.5},
+    "stored":null,"shown":90
+  },
+  {
+    "input": {"name":"Домашний обед, неполные данные","calories":500,"protein":35,"fat":20},
+    "stored":null,"shown":null
+  },
+  {
+    "input": {"name":"Только калории","calories":500,"protein":0,"fat":0,"carbs":0},
+    "stored":null,"shown":null
+  }
+]

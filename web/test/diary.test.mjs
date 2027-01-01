@@ -1,3 +1,4 @@
+import { testMealScores } from './mealScore.mjs'
 import { testConnections } from './connections.mjs'
 import { testPwa } from './pwa.mjs'
 import { testMealPortions } from './mealPortion.mjs'
@@ -147,6 +148,7 @@ test('automatic browser snapshots rotate every three days and preserve meal phot
 testRecipes(modules)
 
 testMealPortions(modules)
+testMealScores(modules)
 testPwa(modules)
 
 test('same meals as Android, with confidence and admission checks', async () => {

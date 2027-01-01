@@ -205,7 +205,7 @@ object NanoGptApi {
                     "name, calories/protein/fat/carbs (итоги = сумма по блюдам), aiThoughts (кратко), " +
                     "items (по каждому блюду: name, estimated_weight_g, portion_basis, calorie_density, " +
                     "calories, protein, fat, carbs, breakdown), confidence_score (1–10), " +
-                    "health_score (0–100), health_note.\n\nРАСЧЁТ:\n$salvageMaterial\n\n" +
+                    "balance_support, health_score (0–100), health_note.\n$MEAL_SCORE_RUBRIC\n\nРАСЧЁТ:\n$salvageMaterial\n\n" +
                     "ЗАПРОС ПОЛЬЗОВАТЕЛЯ: ${userNote.ifBlank { "только фото" }}"
             val structText = complete(
                 apiKey, endpoint, model, null,

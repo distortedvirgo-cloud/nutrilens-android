@@ -103,7 +103,12 @@ object FatBurnProgram {
          */
         val notice: Notice? = null,
         /** Граница для чек-инов и расчёта расхода после перерыва пользователя. */
-        val resumedAt: LocalDate? = null
+        val resumedAt: LocalDate? = null,
+        val pauseWeightKg: Double? = null,
+        val pauseFatPercent: Double? = null,
+        val pauseCalories: Double? = null,
+        val calibratedAt: LocalDate? = null,
+        val calibratedFatPercent: Double? = null
     ) {
         val currentPhase: Phase? get() = phases.getOrNull(current)
         val paused: Boolean get() = pausedSince != null
@@ -401,7 +406,8 @@ object FatBurnProgram {
     fun resume(p: Program, today: LocalDate): Program {
         val since = p.pausedSince ?: return p
         val days = ChronoUnit.DAYS.between(since, today).toInt().coerceAtLeast(0)
-        return p.copy(pausedSince = null, pausedDays = p.pausedDays + days, resumedAt = today)
+        return p.copy(pausedSince = null, pausedDays = p.pausedDays + days, resumedAt = today,
+            calibratedAt = null, calibratedFatPercent = null)
     }
 
     /** «Остаться на удержании» после итога: удержание продолжается без срока. */

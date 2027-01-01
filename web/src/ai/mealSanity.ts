@@ -1,6 +1,7 @@
 import type { AnalysisResult } from './gemini'
 import type { MealItem } from '../data/db'
 import { CHECK_ESTIMATE, MISSING_ENERGY, MISSING_MACROS, macroCalories } from '../data/mealPortion'
+import { macroBalance, mealScore } from './mealScore'
 import { foodKey, referenceFor } from './foodReference'
 
 // Keep absence distinct from a measured zero until after all checks.
@@ -100,14 +101,16 @@ export function finalize(raw: Raw): AnalysisResult {
   }
   const warning = [reason(), missing && MISSING_MACROS].filter(Boolean).join(' ')
   const confidence = clean(raw.confidence_score)
+  const balance = duplicate || conflict || drift || missing || rows.some(r => r.item.calories <= 0)
+    ? null : macroBalance(calories, macros)
   return {
     name: text(raw.name).trim() || items.map(i => i.name).filter(Boolean).join(', ') || 'Приём пищи',
     calories: Math.round(clean(calories)),
     protein: round1(clean(macros.protein)), fat: round1(clean(macros.fat)), carbs: round1(clean(macros.carbs)),
     confidenceScore: confidence ? Math.min(warning ? 5 : 10, Math.max(1, confidence)) : 0,
-    healthScore: raw.health_score == null ? null : Math.min(100, clean(raw.health_score)),
+    ...mealScore(value(raw.health_score), raw.health_note == null ? null : text(raw.health_note), raw.balance_support, balance),
     aiThoughts: warning && calories > 0 ? CHECK_ESTIMATE + ' ' + warning : text(raw.aiThoughts),
-    reasoning: text(raw.reasoning), healthNote: raw.health_note == null ? null : text(raw.health_note),
+    reasoning: text(raw.reasoning),
     items: confirmsPortion && single
       ? [{ ...single, calories: total, protein: clean(macros.protein), fat: clean(macros.fat),
         carbs: clean(macros.carbs), breakdown: missing ? MISSING_MACROS : 'По весу порции.' }]

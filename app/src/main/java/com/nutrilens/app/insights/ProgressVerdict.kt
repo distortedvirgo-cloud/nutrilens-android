@@ -56,18 +56,25 @@ object ProgressVerdict {
         /** Вес по тренду сейчас. */
         val weightNow: Double?,
         /** Перерыв или удержание: вес и должен стоять. */
-        val atMaintenance: Boolean
+        val atMaintenance: Boolean,
+        /** Текущие показатели не переносятся через перерыв или паузу. */
+        val stageStart: LocalDate? = startDate,
+        val paused: Boolean = false
     )
 
     /** Сравниваем талию с замером не ближе чем 3 недели назад — на меньшем отрезке лента тонет в погрешности. */
     const val WAIST_SPAN_DAYS = 21L
 
     fun evaluate(input: Input): Result {
-        val recent = input.weeks.take(2)
+        val boundary = input.stageStart
+        val recent = input.weeks.filter { w ->
+            !input.paused && w.date in input.today.minusDays(21)..input.today &&
+                (boundary == null || w.date.minusDays(w.periodDays.toLong()) >= boundary)
+        }.sortedByDescending { it.date }.take(2)
         val items = listOf(
             pace(input, recent),
             waist(input),
-            strength(input.weeks.firstOrNull()),
+            strength(recent.firstOrNull()),
             share(Kind.DIARY, "Дневник", recent.sumOf { it.diaryDays }, recent.sumOf { it.periodDays },
                 good = 5.0 / 7, watch = 4.0 / 7, unit = "дней с едой",
                 hintGood = "Данных хватает — план видит, как ты ешь",
@@ -82,7 +89,7 @@ object ProgressVerdict {
         val habits = items - body.toSet()
         val known = items.filter { it.level != Level.UNKNOWN }
         val level = when {
-            known.size < 2 || input.weeks.isEmpty() -> Level.UNKNOWN
+            known.size < 2 || recent.isEmpty() || body.all { it.level == Level.UNKNOWN } -> Level.UNKNOWN
             body.any { it.level == Level.BAD } -> Level.BAD
             items.count { it.level == Level.WATCH } + habits.count { it.level == Level.BAD } >= 2 -> Level.WATCH
             habits.any { it.level == Level.BAD } || body.any { it.level == Level.WATCH } -> Level.WATCH
@@ -91,10 +98,14 @@ object ProgressVerdict {
         // Главное — самый важный провал: тело важнее привычек, «плохо» важнее «внимание».
         val worst = (body + habits).firstOrNull { it.level == Level.BAD } ?: (body + habits).firstOrNull { it.level == Level.WATCH }
         val headline = when (level) {
-            Level.GOOD -> if (input.atMaintenance) "Всё идёт хорошо: держим результат" else "Всё идёт хорошо: уходит жир, мышцы на месте"
+            Level.GOOD -> if (input.atMaintenance) "Сейчас держим результат по плану" else "Показатели в пределах плана"
             Level.WATCH -> "В целом нормально, но есть что подтянуть"
             Level.BAD -> "Что-то идёт не так — разберёмся"
-            Level.UNKNOWN -> "Пока рано судить — нужно 1–2 чек-ина"
+            Level.UNKNOWN -> when {
+                input.paused -> "Сушка на паузе"
+                recent.isEmpty() -> "Ждём чек-ин за текущий этап"
+                else -> "Для оценки нужны свежие взвешивания или замеры"
+            }
         }
         return Result(
             level = level,
@@ -107,15 +118,16 @@ object ProgressVerdict {
 
     private fun pace(input: Input, recent: List<Week>): Item {
         val target = input.targetRate
+        if (input.paused) return Item(Kind.PACE, "Темп", Level.UNKNOWN, "пауза", "Оценим темп после возвращения")
         if (input.atMaintenance) {
-            return Item(Kind.PACE, "Темп", Level.GOOD, "перерыв", "Сейчас вес и должен стоять — это часть плана")
+            return Item(Kind.PACE, "Темп", Level.GOOD, "поддержание", "На этом этапе снижение веса не требуется")
         }
         val rates = recent.mapNotNull { it.rate }
         if (rates.isEmpty()) return Item(Kind.PACE, "Темп", Level.UNKNOWN, "—", "Появится после чек-ина с парой недель взвешиваний")
         val avg = rates.average()
         val value = "${fmt(avg)}% в неделю · цель ${fmt(target)}%"
         return when {
-            avg > 1.2 || avg > target * 2 -> Item(Kind.PACE, "Темп", Level.BAD, value, "Слишком быстро — так уходят и мышцы. Ешь весь план, не урезай сверх него")
+            avg > 1.2 || avg > target * 2 -> Item(Kind.PACE, "Темп", Level.BAD, value, "Вес уходит быстро. Проверь питание и восстановление, не увеличивай дефицит")
             avg > 1.0 || avg > target * 1.6 -> Item(Kind.PACE, "Темп", Level.WATCH, value, "Быстрее цели — следи за силой и белком")
             avg >= target * 0.75 -> Item(Kind.PACE, "Темп", Level.GOOD, value, "Вес уходит как надо")
             avg >= target * 0.4 || rates.size < 2 -> Item(Kind.PACE, "Темп", Level.WATCH, value, "Медленнее цели — план подстроится сам, главное — полный дневник")
@@ -124,8 +136,10 @@ object ProgressVerdict {
     }
 
     private fun waist(input: Input): Item {
-        val pts = input.waist.filter { it.second > 0 }.sortedBy { it.first }
-        val last = pts.lastOrNull() ?: return Item(Kind.WAIST, "Талия", Level.UNKNOWN, "—", "Замерь талию на чек-ине — раз в неделю")
+        val pts = input.waist.filter { (date, cm) ->
+            cm > 0 && cm.isFinite() && date <= input.today && (input.stageStart == null || date >= input.stageStart)
+        }.sortedBy { it.first }
+        val last = pts.lastOrNull()?.takeIf { it.first >= input.today.minusDays(7) } ?: return Item(Kind.WAIST, "Талия", Level.UNKNOWN, "—", "Замерь талию на чек-ине — раз в неделю")
         val base = pts.lastOrNull { ChronoUnit.DAYS.between(it.first, last.first) >= WAIST_SPAN_DAYS }
             ?: return Item(Kind.WAIST, "Талия", Level.UNKNOWN, "${fmt(last.second)} см", "Нужны замеры хотя бы за 3 недели")
         val change = last.second - base.second
@@ -133,20 +147,20 @@ object ProgressVerdict {
         val value = "${signed(change)} см за ${weeks.toInt().coerceAtLeast(1)} нед."
         return when {
             input.atMaintenance && abs(change) < 1.0 -> Item(Kind.WAIST, "Талия", Level.GOOD, value, "Держится — результат закрепляется")
-            change <= -0.5 -> Item(Kind.WAIST, "Талия", Level.GOOD, value, "Уменьшается — это и есть уходящий жир")
+            change <= -0.5 -> Item(Kind.WAIST, "Талия", Level.GOOD, value, "Талия уменьшается. Сверяй динамику с трендом веса")
             change < 1.0 -> Item(Kind.WAIST, "Талия", Level.WATCH, value, "Почти не меняется — смотрим ещё пару недель, замеряй в одно время")
-            else -> Item(Kind.WAIST, "Талия", Level.BAD, value, "Талия растёт — дефицита сейчас нет, проверь дневник")
+            else -> Item(Kind.WAIST, "Талия", Level.WATCH, value, "Талия увеличилась. Повтори замер утром в тех же условиях, чтобы уточнить тренд")
         }
     }
 
     private fun strength(last: Week?): Item {
         val signal = last?.strengthSignal
-            ?: return Item(Kind.STRENGTH, "Сила", Level.UNKNOWN, "—", "Загрузи экспорт из Hevy — увидишь, держатся ли мышцы")
+            ?: return Item(Kind.STRENGTH, "Сила", Level.UNKNOWN, "—", "Загрузи экспорт из Hevy, чтобы сравнить силовые показатели")
         val value = last.strengthIndex?.let { "${signed(it)}%" } ?: "—"
         return when (signal) {
-            "green" -> Item(Kind.STRENGTH, "Сила", Level.GOOD, value, "Держится — мышцы на месте")
+            "green" -> Item(Kind.STRENGTH, "Сила", Level.GOOD, value, "Силовые показатели стабильны")
             "yellow" -> Item(Kind.STRENGTH, "Сила", Level.WATCH, value, "Проседает — проверь сон и белок, тяжёлые подходы не убирай")
-            else -> Item(Kind.STRENGTH, "Сила", Level.BAD, value, "Заметно падает — мышцам не хватает ресурса, план уже смягчён")
+            else -> Item(Kind.STRENGTH, "Сила", Level.BAD, value, "Сила заметно снизилась. Дай мышцам восстановиться, проверь сон и белок")
         }
     }
 
@@ -184,14 +198,15 @@ object ProgressVerdict {
         val w0 = input.startWeight
         val w1 = input.weightNow
         if (w0 != null && w1 != null) parts += "${signed(w1 - w0)} кг"
-        val pts = input.waist.filter { it.second > 0 && !it.first.isBefore(start) }.sortedBy { it.first }
-        val waistBefore = input.waist.filter { it.second > 0 && !it.first.isAfter(start) }.maxByOrNull { it.first } ?: pts.firstOrNull()
-        val waistNow = pts.lastOrNull()
+        val pts = input.waist.filter { it.second > 0 && it.second.isFinite() && it.first in start.minusDays(7)..input.today }
+            .sortedBy { it.first }
+        val waistBefore = pts.lastOrNull { it.first <= start } ?: pts.firstOrNull { it.first <= start.plusDays(7) }
+        val waistNow = pts.lastOrNull()?.takeIf { it.first >= maxOf(start, input.today.minusDays(7)) }
         if (waistBefore != null && waistNow != null && waistNow.first.isAfter(waistBefore.first)) {
             parts += "талия ${signed(waistNow.second - waistBefore.second)} см"
         }
         parts += "$weeks ${plural(weeks.toInt(), "неделя", "недели", "недель")}"
-        return "С начала программы: " + parts.joinToString(", ")
+        return "С начала программы · " + parts.joinToString(", ")
     }
 
     private fun fmt(v: Double): String = String.format(Locale.ROOT, "%.1f", v).replace('.', ',')

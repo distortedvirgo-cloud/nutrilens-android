@@ -36,11 +36,11 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.nutrilens.app.data.BodyComposition
 import com.nutrilens.app.data.NutriLensDatabase
 import com.nutrilens.app.data.SettingsRepository
+import com.nutrilens.app.data.calibrationStatus
 import com.nutrilens.app.data.fatBurnProgramState
 import com.nutrilens.app.data.fatTrendNow
 import com.nutrilens.app.insights.FatBurnPlanner
 import com.nutrilens.app.insights.ProgressVerdict
-import com.nutrilens.app.insights.Trend
 import com.nutrilens.app.ui.theme.NutriTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -80,17 +80,21 @@ class ProgressCheckViewModel(application: Application) : AndroidViewModel(applic
         val today = LocalDate.now()
         val start = program?.startDate
         val male = BodyComposition.isMale(settings)
-        val measurements = db.bodyMeasurementDao().all()
-        val fat = fatTrendNow(measurements) ?: if (male) 25.0 else 32.0
+        val measurements = db.bodyMeasurementDao().all().filter { it.date <= today.toString() }
+        val weights = db.weightDao().since(today.minusDays(21).toString())
+        val status = program?.let { calibrationStatus(it, today, weights, measurements) }
+        val stageStart = listOfNotNull(start, program?.currentPhase?.startDate, program?.resumedAt).maxOrNull()
+        val fat = program?.calibratedFatPercent ?: program?.pauseFatPercent
+            ?: program?.currentPhase?.startFat ?: fatTrendNow(measurements) ?: if (male) 25.0 else 32.0
         val targetRate = FatBurnPlanner.weeklyRate(fat, target, male, FatBurnPlanner.Pace.of(settings.fatBurnPace)) * 100
         val weeks = db.checkInDao().all()
-            .filter { start == null || it.date >= start.toString() }
-            .sortedByDescending { it.date }
+            .filter { it.date in today.minusDays(21).toString()..today.toString() }
             .mapNotNull { c ->
                 val date = runCatching { LocalDate.parse(c.date) }.getOrNull() ?: return@mapNotNull null
                 ProgressVerdict.Week(
                     date = date,
-                    rate = c.decisionRate ?: c.weeklyRatePercent,
+                    // Темп, исключённый из решения (вода, мало данных), не подменяем сырым.
+                    rate = c.decisionRate,
                     diaryDays = c.diaryDays,
                     proteinDays = c.proteinDays,
                     periodDays = c.periodDays,
@@ -104,11 +108,6 @@ class ProgressCheckViewModel(application: Application) : AndroidViewModel(applic
             val w = m.waistCm ?: return@mapNotNull null
             runCatching { LocalDate.parse(m.date) to w }.getOrNull()
         }
-        val weightNow = Trend.smooth(
-            db.weightDao().since(today.minusDays(90).toString()).mapNotNull { w ->
-                runCatching { FatBurnPlanner.DayValue(LocalDate.parse(w.date), w.weight) }.getOrNull()
-            }
-        ).lastOrNull()?.trend
         val result = ProgressVerdict.evaluate(
             ProgressVerdict.Input(
                 today = today,
@@ -117,8 +116,10 @@ class ProgressCheckViewModel(application: Application) : AndroidViewModel(applic
                 waist = waist,
                 startDate = start,
                 startWeight = program?.startWeight,
-                weightNow = weightNow,
-                atMaintenance = program?.atMaintenanceCalories == true
+                weightNow = status?.takeIf { it.weightReady }?.stableWeight,
+                atMaintenance = program?.atMaintenanceCalories == true,
+                stageStart = stageStart,
+                paused = program?.paused == true
             )
         )
         return State.Ready(result)
@@ -206,8 +207,8 @@ fun ProgressCheckScreen(onBack: () -> Unit, viewModel: ProgressCheckViewModel = 
                     }
                 }
                 Text(
-                    "Темп, талия и сила показывают результат, привычки объясняют, почему он такой. " +
-                        "Темп и привычки — за последние 2 чек-ина, талия — за 3+ недели.",
+                    "Оцениваем до двух недавних чек-инов текущего этапа и изменение талии за три недели или дольше. " +
+                        "После паузы собираем данные заново. По одному изменению веса нельзя судить о жировой массе.",
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.onSurfaceVariant
                 )

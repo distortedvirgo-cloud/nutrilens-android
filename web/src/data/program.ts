@@ -71,6 +71,13 @@ export interface Program {
   pausedSince: string | null
   /** Первый день после паузы. Не включаем дни паузы в следующий чек-ин. */
   resumedAt?: string
+  /** Вес, состав тела и калории блока до паузы. Не зависят от записей в отпуске. */
+  pauseWeightKg?: number
+  pauseFatPercent?: number
+  pauseCalories?: number
+  /** Последняя подтверждённая оценка. Пока нет новых замеров, она остаётся ориентиром для БЖУ. */
+  calibratedAt?: string
+  calibratedFatPercent?: number
   /** Удержание отработано — программа завершена (дата). */
   completedDate: string | null
   /** После завершения выбрал «Остаться на удержании». */
@@ -247,8 +254,9 @@ export interface CheckinFacts {
   today: string
   /** Тренд процента жира по замерам; null — замеров нет. */
   trendFat: number | null
-  /** Худший из двух последних замеров (3.28): цель засчитывается, только если и он до неё дошёл. */
-  confirmFat?: number | null
+  /** Худший из пары свежих замеров. Без подтверждения не меняем цели. */
+  confirmFat: number | null
+  pace?: Pace | null
   /** Неделя «вес стоит» по тренду и дневник полный (правило чек-ина). */
   flat: boolean
   diaryComplete: boolean
@@ -275,7 +283,7 @@ function goToBreak(p: Program, f: CheckinFacts, reason: EndReason): { program: P
   if (q.phases[q.currentPhase + 1]?.type !== 'break') {
     // Последний блок закончился, а до цели не дошли: ещё один блок — после перерыва.
     const from = f.trendFat ?? cur.targetFat ?? q.target
-    const weeks = clamp(estimateWeeks(from, q.target, f.weight, q.female), PROGRAM.minBlockWeeks, PROGRAM.blockWeeks)
+    const weeks = clamp(estimateWeeks(from, q.target, f.weight, q.female, f.pace), PROGRAM.minBlockWeeks, PROGRAM.blockWeeks)
     const phases = [...q.phases]
     phases.splice(q.currentPhase + 1, 0, emptyPhase('break', 0, PROGRAM.breakDays / 7, null), emptyPhase('block', 0, weeks, q.target))
     q = { ...q, phases: renumber(phases) }
@@ -337,7 +345,7 @@ function goToNextBlock(p: Program, today: string, fat: number | null): { program
  * Этапы меняются только на чек-ине. Порядок проверок важен: сначала цель всей
  * программы, потом промежуточная, потом плато, потом время.
  */
-export function checkinProgram(p: Program, f: CheckinFacts): { program: Program; change: PhaseChange | null } {
+function advanceProgram(p: Program, f: CheckinFacts): { program: Program; change: PhaseChange | null } {
   if (p.pausedSince || p.completedDate) return { program: p, change: null }
   const i = p.currentPhase
   const cur0 = currentPhase(p)
@@ -346,9 +354,7 @@ export function checkinProgram(p: Program, f: CheckinFacts): { program: Program;
   const q: Program = { ...p, phases: p.phases.map((ph, k) => (k === i ? { ...ph, checkins: ph.checkins + 1, flatWeeks } : ph)) }
   const cur = currentPhase(q)
   const days = activeDays(q, i, f.today)
-  // Цель — по тренду и двум последним замерам: одна удачная лента не закрывает этап (3.28).
-  const confirm = f.confirmFat === undefined ? f.trendFat : f.confirmFat
-  const reached = (level: number) => f.trendFat != null && f.trendFat <= level && confirm != null && confirm <= level
+  const reached = (level: number) => f.trendFat != null && f.trendFat <= level && f.confirmFat != null && f.confirmFat <= level
   const final = reached(q.target + PROGRAM.reachedMargin)
 
   if (cur.type === 'maintenance') {
@@ -369,6 +375,45 @@ export function checkinProgram(p: Program, f: CheckinFacts): { program: Program;
   return { program: q, change: null }
 }
 
+/** Пересчитываем оставшийся путь уже после проверки срока этапа. Прошедшие
+ * недели остаются в блоке, накопившийся вес не продлевает его сверх 8 недель. */
+export function recalibrateProgram(p: Program, f: CheckinFacts): Program {
+  const phase = currentPhase(p)
+  const fat = f.trendFat
+  if (p.pausedSince || p.completedDate || phase.type === 'maintenance' ||
+      fat == null || f.confirmFat == null || fat <= p.target + PROGRAM.reachedMargin || !(f.weight > 0)) return p
+  const past = p.phases.slice(0, p.currentPhase)
+  const future = (from: number) => buildPhases(from, p.target, f.weight, p.female, phase.index + 1, f.pace)
+  if (phase.type === 'break') return { ...p, phases: [...past, phase, ...future(fat)] }
+
+  const spent = Math.floor(activeDays(p, p.currentPhase, f.today) / 7)
+  const capacity = PROGRAM.blockWeeks - spent
+  if (capacity <= 0) return p
+  const need = estimateWeeks(fat, p.target, f.weight, p.female, f.pace)
+  if (need <= capacity) {
+    const plannedWeeks = clamp(spent + need, PROGRAM.minBlockWeeks, PROGRAM.blockWeeks)
+    return { ...p, phases: [...past, { ...phase, plannedWeeks, targetFat: p.target },
+      emptyPhase('maintenance', 1, PROGRAM.maintenanceWeeks, null)] }
+  }
+  const targetFat = clamp(round05(fat - (fat - p.target) * capacity / need), p.target + PROGRAM.reachedMargin, fat)
+  const rest = emptyPhase('break', phase.index, PROGRAM.breakDays / 7, null)
+  return { ...p, phases: [...past, { ...phase, plannedWeeks: PROGRAM.blockWeeks, targetFat }, rest, ...future(targetFat)] }
+}
+
+export function checkinProgram(p: Program, f: CheckinFacts): { program: Program; change: PhaseChange | null } {
+  const { program, change } = advanceProgram(p, f)
+  const confirmed = f.confirmFat != null && f.trendFat != null && !p.pausedSince && !p.completedDate
+    ? { ...program, calibratedAt: f.today, calibratedFatPercent: f.trendFat } : program
+  const adjusted = recalibrateProgram(confirmed, f)
+  if (change?.to === 'block' && adjusted !== confirmed) {
+    const block = currentPhase(adjusted)
+    return { program: adjusted, change: { ...change,
+      title: `Перерыв окончен → блок ${block.index} из ${blockCount(adjusted)}`,
+      text: `Следующая цель блока — ${fmtPct(block.targetFat!)}. Срок уточнён по новым замерам.` } }
+  }
+  return { program: adjusted, change }
+}
+
 /**
  * При открытии приложения: перерыв закончился ровно через 14 дней — следующий
  * блок начинается сразу, не дожидаясь чек-ина. Остальные переходы — только на чек-ине.
@@ -380,8 +425,11 @@ export function tickProgram(p: Program, today: string, fat: number | null): { pr
   return goToNextBlock(p, today, fat)
 }
 
-export function pauseProgram(p: Program, today: string): Program {
-  return p.pausedSince ? p : { ...p, pausedSince: today }
+export function pauseProgram(p: Program, today: string, snapshot?: Pick<Program, 'pauseWeightKg' | 'pauseFatPercent' | 'pauseCalories'>): Program {
+  return p.pausedSince || p.completedDate ? p : {
+    ...p, pausedSince: today, pauseWeightKg: snapshot?.pauseWeightKg,
+    pauseFatPercent: snapshot?.pauseFatPercent, pauseCalories: snapshot?.pauseCalories
+  }
 }
 
 /** Продолжить: дни паузы уходят в pausedDays этапа и в его недели не считаются. */
@@ -391,7 +439,7 @@ export function resumeProgram(p: Program, today: string): Program {
   const ph = p.phases[i]
   const from = ph.startDate && p.pausedSince < ph.startDate ? ph.startDate : p.pausedSince
   const add = Math.max(0, daysBetween(from, today))
-  return { ...p, pausedSince: null, resumedAt: today, phases: p.phases.map((x, k) => (k === i ? { ...x, pausedDays: x.pausedDays + add, flatWeeks: 0 } : x)) }
+  return { ...p, pausedSince: null, resumedAt: today, calibratedAt: undefined, calibratedFatPercent: undefined, phases: p.phases.map((x, k) => (k === i ? { ...x, pausedDays: x.pausedDays + add, flatWeeks: 0 } : x)) }
 }
 
 // ---------- Тексты ----------
@@ -412,7 +460,8 @@ export function phaseBadge(p: Program, today: string): string {
     return `Перерыв · ещё ${daysWord(left)}`
   }
   if (cur.type === 'maintenance') return `Удержание · неделя ${phaseWeek(p, today)}`
-  const from = cur.startFat != null ? `${Math.round(cur.startFat)}%` : null
+  const baseline = p.calibratedFatPercent ?? p.pauseFatPercent ?? cur.startFat
+  const from = baseline != null ? fmtPct(baseline) : null
   return `🔥 Блок ${cur.index} из ${blockCount(p)} · неделя ${phaseWeek(p, today)}${cur.targetFat != null ? ` · ${from ? `${from} → ` : 'цель '}${f1(cur.targetFat)}%` : ''}`
 }
 
@@ -421,7 +470,7 @@ export function phaseLine(p: Program | null, plan: FatPlan): string {
   const deficit = Math.max(0, round10(plan.tdee - plan.calories))
   if (!p || inDeficit(p)) return `Дефицит ${deficit} ккал, белок ${plan.protein} г`
   const m = maintenancePlan(plan, p.female)
-  if (p.pausedSince) return `Пауза: ешь на уровне расхода ≈ ${m.calories} ккал — этапы стоят и подождут`
+  if (p.pausedSince) return `Питание на поддержании ≈ ${m.calories} ккал. Отсчёт недель приостановлен.`
   if (p.completedDate) return `Удержание: ешь на уровне расхода ≈ ${m.calories} ккал, белок ${m.protein} г`
   if (currentPhase(p).type === 'break') return `Ешь на уровне расхода (≈ ${m.calories} ккал) — это часть плана, не срыв`
   return `Удержание: ≈ ${m.calories} ккал, белок ${m.protein} г — закрепляем результат`
@@ -468,7 +517,8 @@ export interface ProgramSummary { startFat: number; fatNow: number | null; weeks
 
 export function programSummary(p: Program, today: string, fatNow: number | null, weightNow: number | null, avgScore: number | null): ProgramSummary {
   const end = p.completedDate ?? today
-  const fatKgLost = fatNow != null && weightNow != null
+  if (p.resumedAt && (!p.calibratedAt || p.calibratedAt < p.resumedAt)) fatNow = null
+  const fatKgLost = fatNow != null && weightNow != null && weightNow >= 30 && weightNow <= 300
     ? Math.round((p.startWeight * p.startFat / 100 - weightNow * fatNow / 100) * 10) / 10
     : null
   return { startFat: p.startFat, fatNow, weeks: Math.max(1, Math.round(daysBetween(p.startDate, end) / 7)), fatKgLost, avgScore }
@@ -524,14 +574,23 @@ export function parseProgram(v: unknown, female = false, lastCheckInDate?: unkno
   if (!isDate(o.startDate) || !phases.length || startFat == null || startWeight == null || target == null) return null
   const cp = clamp(Math.round(optNum(o.currentPhase ?? o.current) ?? 0), 0, phases.length - 1)
   if (o.pausedDays != null) phases[cp].pausedDays = Math.max(0, optNum(o.pausedDays) ?? 0)
+  const optional = (v: unknown, min: number, max: number) => {
+    const value = optNum(v)
+    return value != null && value >= min && value <= max ? value : undefined
+  }
   const n = o.notice as Record<string, unknown> | null | undefined
   return {
     startDate: o.startDate, startFat, startWeight, target, female: o.female == null ? female : !!o.female,
     phases, currentPhase: cp,
+    calibratedAt: isDate(o.calibratedAt) ? o.calibratedAt : undefined,
+    calibratedFatPercent: optional(o.calibratedFatPercent, 3, 60),
+    pauseWeightKg: optional(o.pauseWeightKg, 30, 300),
+    pauseFatPercent: optional(o.pauseFatPercent, 3, 60),
+    pauseCalories: optional(o.pauseCalories, 1, 15000),
     pausedSince: isDate(o.pausedSince) ? o.pausedSince : null,
     // Android сохраняет день продолжения вместо даты предыдущего чек-ина.
     resumedAt: isDate(o.resumedAt) ? o.resumedAt
-      : phases[cp].pausedDays > 0 && isDate(lastCheckInDate) ? lastCheckInDate : undefined,
+      : !isDate(o.pausedSince) && phases[cp].pausedDays > 0 && isDate(lastCheckInDate) ? lastCheckInDate : undefined,
     completedDate: isDate(o.completedDate) ? o.completedDate : o.completed ? (phases[cp].endedDate ?? o.startDate) : null,
     stayMaintenance: !!(o.stayMaintenance ?? o.stayOnMaintenance),
     notice: n && typeof n.title === 'string' ? { title: n.title, text: typeof n.text === 'string' ? n.text : '' } : null

@@ -2,6 +2,8 @@ package com.nutrilens.app.data
 
 import android.content.Context
 import android.util.Log
+import androidx.room.withTransaction
+import com.nutrilens.app.insights.CutCalibration
 import com.nutrilens.app.insights.CheckInPlanner
 import com.nutrilens.app.insights.Cycle
 import com.nutrilens.app.insights.FatBurnPlanner
@@ -117,9 +119,9 @@ object FatBurnPlanSync {
         }
 
         // 2. Сменили итоговую цель в Профиле — будущие этапы пересобираем от текущей точки.
-        val weight = db.weightDao().latest()?.weight?.takeIf { it > 0 }
+        val weight = db.weightDao().latestOnOrBefore(today.toString())?.weight?.takeIf { it in 30.0..300.0 }
         if (program != null && kotlin.math.abs(program.target - target) > 0.01) {
-            val fat = fatTrendNow(db.bodyMeasurementDao().all())
+            val fat = fatTrendNow(db.bodyMeasurementDao().all().filter { it.date <= today.toString() })
             val retargeted = FatBurnProgram.retarget(program, target, fat, weight ?: program.startWeight, male, FatBurnPlanner.Pace.of(settings.fatBurnPace))
             program = retargeted
             repo.update { it.withProgram(retargeted) }
@@ -129,7 +131,7 @@ object FatBurnPlanSync {
 
         // 3. Прошли 14 дней перерыва — следующий блок, не дожидаясь чек-ина.
         if (program != null) {
-            val fat = fatTrendNow(db.bodyMeasurementDao().all())
+            val fat = program.calibratedFatPercent ?: program.pauseFatPercent ?: program.currentPhase?.startFat ?: program.startFat
             val t = FatBurnProgram.onAppOpen(program, today, fat, weight ?: program.startWeight, male)
             if (t.changed) {
                 val next = t.program
@@ -172,8 +174,8 @@ object FatBurnPlanSync {
      */
     private suspend fun migrateProgram(db: NutriLensDatabase, settings: SettingsEntity, today: LocalDate): FatBurnProgram.Program? {
         val target = settings.targetFatPercent ?: return null
-        val measurements = db.bodyMeasurementDao().all()
-        val checkIns = db.checkInDao().all()
+        val measurements = db.bodyMeasurementDao().all().filter { it.date <= today.toString() && it.fatPercent in 3.0..60.0 }
+        val checkIns = db.checkInDao().all().filter { it.date <= today.toString() }
         val firstCheckIn = checkIns.firstOrNull()
         val candidates = listOfNotNull(
             parseDate(settings.fatBurnStartDate),
@@ -182,7 +184,7 @@ object FatBurnPlanSync {
         )
         val start = (candidates.minByOrNull { it.toEpochDay() } ?: measurements.firstOrNull()?.let { parseDate(it.date) } ?: today)
             .let { if (it.isAfter(today)) today else it }
-        val weights = db.weightDao().all()
+        val weights = db.weightDao().all().filter { it.date <= today.toString() && it.weight in 30.0..300.0 }
         val w = weights.lastOrNull { it.date <= start.toString() } ?: weights.firstOrNull() ?: return null
         val male = BodyComposition.isMale(settings)
         val m = measurements.lastOrNull { it.date <= start.toString() } ?: measurements.firstOrNull()
@@ -266,10 +268,10 @@ object FatBurnPlanSync {
                     val reference = measurement ?: db.bodyMeasurementDao().latest()
                     if (reference != null) FatCalibration.apply(appContext, look, reference)
                 }
-                val weight = db.weightDao().latest()?.weight?.takeIf { it > 0 } ?: return@withContext false
+                val weight = db.weightDao().latestOnOrBefore(today.toString())?.weight?.takeIf { it in 30.0..300.0 } ?: return@withContext false
                 val before = repo.get()
                 val male = BodyComposition.isMale(before)
-                val fat = fatTrendNow(db.bodyMeasurementDao().all()) ?: if (male) 25.0 else 32.0
+                val fat = fatTrendNow(db.bodyMeasurementDao().all().filter { it.date <= today.toString() }) ?: if (male) 25.0 else 32.0
                 val program = FatBurnProgram.create(today, fat, target, weight, male, FatBurnPlanner.Pace.of(before.fatBurnPace))
                 repo.update {
                     it.copy(
@@ -311,7 +313,7 @@ object FatBurnPlanSync {
                 val male = BodyComposition.isMale(settings)
                 val base = buildInput(db, settings, target, today, usePrevious = false)
                 val weight = weightKg ?: base?.weightKg ?: return@withContext null
-                val fat = fatPercent ?: fatTrendNow(db.bodyMeasurementDao().all()) ?: if (male) 25.0 else 32.0
+                val fat = fatPercent ?: fatTrendNow(db.bodyMeasurementDao().all().filter { it.date <= today.toString() }) ?: if (male) 25.0 else 32.0
                 val input = (base ?: FatBurnPlanner.Input(
                     male = male,
                     heightCm = BodyComposition.heightCm(settings),
@@ -365,27 +367,30 @@ object FatBurnPlanSync {
         val ok = mutex.withLock {
             withContext(Dispatchers.IO) {
                 val db = NutriLensDatabase.getInstance(appContext)
-                val reference = db.bodyMeasurementDao().latest() ?: return@withContext false
+                val today = LocalDate.now()
+                val reference = db.bodyMeasurementDao().all().lastOrNull { it.date <= today.toString() } ?: return@withContext false
                 if (!FatCalibration.apply(appContext, look, reference)) return@withContext false
                 val repo = SettingsRepository(db.settingsDao())
                 val settings = repo.get()
                 val target = settings.targetFatPercent ?: return@withContext true
                 val program = settings.fatBurnProgramState ?: return@withContext true
                 if (program.completed) return@withContext true
-                val fat = fatTrendNow(db.bodyMeasurementDao().all()) ?: look
-                val weight = db.weightDao().latest()?.weight ?: program.startWeight
+                val fat = fatTrendNow(db.bodyMeasurementDao().all().filter { it.date <= today.toString() }) ?: look
+                val weight = db.weightDao().latestOnOrBefore(today.toString())?.weight ?: program.startWeight
                 val male = BodyComposition.isMale(settings)
                 // Старт этапа — от нового процента: иначе блоки собрались бы от старой цифры.
                 val phases = program.phases.toMutableList()
                 program.currentPhase?.let { phases[program.current] = it.copy(startFat = fat) }
                 val shifted = program.copy(
+                    calibratedFatPercent = fat,
+                    pauseFatPercent = if (program.paused) fat else program.pauseFatPercent,
                     phases = phases,
                     startFat = if (program.current == 0) fat else program.startFat
                 )
                 val next = FatBurnProgram.retarget(shifted, target, fat, weight, male, FatBurnPlanner.Pace.of(settings.fatBurnPace))
                 repo.update { it.withProgram(next) }
                 val input = buildInput(db, repo.get(), target, LocalDate.now(), usePrevious = true)
-                val plan = input?.let { phasePlan(it, next, freshBlock = next.inActiveBlock) }
+                val plan = input?.let { phasePlan(it.copy(fatPercent = fat), next, freshBlock = next.inActiveBlock) }
                 if (plan != null) repo.update { it.withPlan(plan.copy(note = "Процент уточнён по виду — план пересчитан"), target) }
                 true
             }
@@ -458,10 +463,28 @@ object FatBurnPlanSync {
                 val target = settings.targetFatPercent ?: return@withContext
                 val program = settings.fatBurnProgramState ?: return@withContext
                 val today = LocalDate.now()
-                val next = transform(program, today)
-                if (next == program) return@withContext
+                val transformed = transform(program, today)
+                if (transformed == program) return@withContext
+                val pausing = !program.paused && transformed.paused
+                val resuming = program.paused && !transformed.paused
+                // Обновление могло прийти во время паузы. Не берём для дефицита
+                // праздничные замеры или текущую норму поддержания.
+                val next = if (pausing || resuming && program.pauseWeightKg == null) {
+                    val date = program.pausedSince?.minusDays(1) ?: today
+                    val snapshot = CutCalibration.capture(
+                        program, date,
+                        weightSamples(db.weightDao().since(date.minusDays(90).toString())),
+                        fatSamples(db.bodyMeasurementDao().all()),
+                        settings.planCalories?.takeIf { pausing && program.inActiveBlock }
+                    )
+                    transformed.copy(pauseWeightKg = snapshot.pauseWeightKg,
+                        pauseFatPercent = snapshot.pauseFatPercent, pauseCalories = snapshot.pauseCalories)
+                } else transformed
                 val plan = if (recalc) {
-                    buildInput(db, settings.withProgram(next), target, today, usePrevious = true)?.let { phasePlan(it, next, freshBlock) }
+                    buildInput(db, settings.withProgram(next), target, today, usePrevious = true)?.let {
+                        if (resuming && next.inActiveBlock) FatBurnPlanner.resumePlan(it, next.pauseCalories)
+                        else phasePlan(it, next, freshBlock)
+                    }
                 } else null
                 repo.update { s0 ->
                     extra(if (plan != null) s0.withPlan(plan, target) else s0).withProgram(next)
@@ -520,6 +543,10 @@ object FatBurnPlanSync {
         if (!initial.checkInsActive || weightKg !in 30.0..300.0) return null
         val resumed = initial.fatBurnProgramState?.resumedAt
         if (resumed != null && today < resumed.plusDays(7)) return null
+        // Повторное нажатие или старая открытая форма не должны второй раз менять цель.
+        if (initial.lastCheckInDate == todayStr) {
+            db.checkInDao().latest()?.takeIf { it.date == todayStr }?.let { return it }
+        }
 
         // 1. Сначала сохраняем то, что ввёл человек: вес сегодня, замер и рост.
         db.weightDao().upsert(WeightEntity(todayStr, weightKg))
@@ -534,19 +561,21 @@ object FatBurnPlanSync {
         val start = today.minusDays(period.toLong())
         val end = today.minusDays(1)
 
-        // 3. Тренд веса — по истории побольше периода, чтобы сглаживание успело «разогреться».
-        val trendPoints = Trend.smooth(
-            db.weightDao().since(maxOf(today.minusDays(90), resumed ?: LocalDate.MIN).toString()).mapNotNull { w ->
-                if (w.date > today.toString() || w.weight !in 30.0..300.0) return@mapNotNull null
-                runCatching { FatBurnPlanner.DayValue(LocalDate.parse(w.date), w.weight) }.getOrNull()
-            }
-        )
-        val trendNow = trendPoints.lastOrNull()?.trend
-        // Нет взвешиваний до периода — считаем от первого внутри него (если их хотя бы два).
+        // 3. Границы этапа и паузы общие для трендов, целей и отчёта.
+        val programNow = settings.fatBurnProgramState
+        val phaseBoundary = listOfNotNull(resumed, programNow?.currentPhase?.startDate).maxOrNull()
+        val measurements = db.bodyMeasurementDao().all().filter { it.date <= todayStr }
+        val weights = db.weightDao().since(today.minusDays(90).toString())
+        val calibration = calibrationStatus(programNow, today, weights, measurements)
+        val trendPoints = calibration.weightPoints.filter { phaseBoundary == null || it.date >= phaseBoundary }
+        val trendNow = calibration.stableWeight
         val trendStart = Trend.valueAt(trendPoints, start)
             ?: trendPoints.takeIf { it.size >= 2 }?.first()?.trend
         val trendChange = if (trendNow != null && trendStart != null) trendNow - trendStart else null
-        val weeklyRate = Trend.weeklyLossPercent(trendPoints, period.toLong())
+        val early = phaseBoundary != null && today < phaseBoundary.plusDays(FatBurnPlanner.EARLY_PHASE_DAYS.toLong())
+        // Изменение воды в начале блока не должно вызывать красный сигнал по мышцам.
+        val weeklyRate = if (early || !calibration.weightReady) null
+            else Trend.weeklyLossPercent(trendPoints, period.toLong())
 
         // 4. Дневник периода: калории, белок и отметки силовых по дням.
         val meals = db.mealDao().mealsBetween(start.toString(), end.toString()).groupBy { it.date }
@@ -574,8 +603,7 @@ object FatBurnPlanSync {
         }
 
         // 5. Итоги — против плана, который действовал всю прошлую неделю.
-        val measurements = db.bodyMeasurementDao().all()
-        val fatPercent = measurements.lastOrNull()?.fatPercent?.takeIf { it > 0 }
+        val fatPercent = calibration.latestFat?.takeIf { it.date >= start }?.raw
         val goalsBefore = effectiveMacroGoals(settings, weightKg, fatPercent)
         val kcalBefore = settings.effectiveDailyGoal
         val review = CheckInPlanner.review(
@@ -589,9 +617,10 @@ object FatBurnPlanSync {
         )
 
         // 5б. Сила по экспорту тренировок (3.27): худший из двух сигналов решает за мышцы.
-        val programNow = settings.fatBurnProgramState
-        val phaseBoundary = listOfNotNull(resumed, programNow?.currentPhase?.startDate).maxOrNull()
-        val history = db.checkInDao().all().filter { it.date < todayStr && (phaseBoundary == null || it.date >= phaseBoundary.toString()) }
+        val history = db.checkInDao().all().filter {
+            it.date < todayStr && (phaseBoundary == null || it.date >= phaseBoundary.toString()) &&
+                (resumed == null || it.date > resumed.toString())
+        }
         val previous = history.lastOrNull()
         val strength = strengthOutcome(context, db, today, programNow)
         val muscleSignal = StrengthCheck.worst(review.signal.name.lowercase(), strength?.signal)
@@ -604,11 +633,16 @@ object FatBurnPlanSync {
             on && Cycle.checkInInWaterPhase(today, CycleStore.starts(context))
         }
 
-        // 6. Решение по плану.
-        val input = buildInput(db, settings, target, today, usePrevious = true) ?: return null
+        // 6. Рост веса сам по себе ничего не говорит о доле жира.
+        val since = parseDate(settings.lastCheckInDate) ?: start.minusDays(1)
+        val updateFat = !waterPhase && calibration.weightReady &&
+            calibration.fatChange(since) != null
+        val input = buildInput(db, settings, target, today, usePrevious = true,
+            status = calibration, updateFat = updateFat) ?: return null
         val decision = FatBurnPlanner.checkIn(
             input,
             FatBurnPlanner.CheckInContext(
+                refreshMacros = updateFat,
                 previousProtein = settings.planProtein,
                 previousFat = settings.planFat,
                 previousCarbs = settings.planCarbs,
@@ -644,11 +678,13 @@ object FatBurnPlanSync {
             // Плато считаем только внутри блока: в перерыве вес и должен стоять.
             if (!programBefore.inActiveBlock) flatWeeks = 0
             val t = FatBurnProgram.onCheckIn(
-                programBefore, today, fatTrendNow(measurements), flatWeeks, weightKg, male,
+                programBefore, today, input.fatPercent, flatWeeks, input.weightKg, male,
                 strengthDrop = strength?.earlyBreak == true,
-                confirmFat = fatConfirmNow(measurements)
+                confirmFat = calibration.confirmFat.takeIf { updateFat }
             )
-            val after = t.program
+            val after = if (updateFat && input.fatPercent != null) {
+                CutCalibration.project(t.program, today, input.fatPercent, input.weightKg, male, input.pace)
+            } else t.program
             programAfter = after
             phaseChange = FatBurnProgram.transitionText(t, programBefore)
             if (t.changed) flatWeeks = 0
@@ -656,7 +692,19 @@ object FatBurnPlanSync {
                 after.inActiveBlock && t.changed -> FatBurnPlanner.compute(input.copy(previousCalories = null, previousDate = null, phaseStart = today))
                     .copy(note = "Новый блок — свежий дефицит по твоему текущему расходу")
                 after.inActiveBlock -> decision.plan
-                else -> maintenancePlan(decision.plan, after, weightKg)
+                else -> maintenancePlan(decision.plan, after, input.weightKg)
+            }
+            if (updateFat && after.inActiveBlock) {
+                val forecast = FatBurnProgram.forecast(after, today)
+                val detail = forecast?.let { " Ориентир до цели — ${FatBurnProgram.rangeText(it)}." }.orEmpty()
+                plan = plan.copy(note = "${plan.note.trimEnd('.')}. БЖУ и сроки уточнены по новым замерам.$detail")
+            } else if (resumed != null && after.inActiveBlock && after.calibratedAt == null) {
+                val hint = when {
+                    waterPhase -> "Уточним прогноз, когда колебания воды пройдут."
+                    !calibration.weightReady -> "Для сверки нужны три утренних взвешивания за пять дней или дольше."
+                    else -> "Для сверки повтори замер тела тем же способом через три дня или позже."
+                }
+                plan = plan.copy(note = "${plan.note.trimEnd('.')}. $hint")
             }
             if (!after.inActiveBlock) {
                 nextAction = if (after.awaitingChoice) "Выбери на «Сегодня»: остаться на удержании или выключить режим"
@@ -664,9 +712,7 @@ object FatBurnPlanSync {
             }
         }
 
-        val fatChange = if (measurements.size >= 2) {
-            measurements[measurements.size - 1].fatPercent - measurements[measurements.size - 2].fatPercent
-        } else null
+        val fatChange = calibration.fatChange(since).takeUnless { waterPhase }
 
         val entity = CheckInEntity(
             date = todayStr,
@@ -709,21 +755,23 @@ object FatBurnPlanSync {
             strengthLifts = strength?.lifts?.takeIf { it.isNotEmpty() }?.let(StrengthCheck::encode),
             strengthTip = strength?.tip
         )
-        db.checkInDao().upsert(entity)
         val savedProgram = programAfter
-        repo.update {
-            it.copy(
-                planCalories = plan.calories,
-                planProtein = plan.protein,
-                planFat = plan.fat,
-                planCarbs = plan.carbs,
-                planTdee = plan.tdee,
-                planNote = plan.note,
-                planDate = todayStr,
-                planObserved = plan.observed,
-                planTargetFat = target,
-                lastCheckInDate = todayStr
-            ).let { s0 -> if (savedProgram != null) s0.withProgram(savedProgram) else s0 }
+        db.withTransaction {
+            db.checkInDao().upsert(entity)
+            repo.update {
+                it.copy(
+                    planCalories = plan.calories,
+                    planProtein = plan.protein,
+                    planFat = plan.fat,
+                    planCarbs = plan.carbs,
+                    planTdee = plan.tdee,
+                    planNote = plan.note,
+                    planDate = todayStr,
+                    planObserved = plan.observed,
+                    planTargetFat = target,
+                    lastCheckInDate = todayStr
+                ).let { s0 -> if (savedProgram != null) s0.withProgram(savedProgram) else s0 }
+            }
         }
         return entity
     }
@@ -738,19 +786,25 @@ object FatBurnPlanSync {
         today: LocalDate,
         program: FatBurnProgram.Program?
     ): StrengthCheck.Outcome? {
-        val rows = TrainingStore.rows(context)
+        val boundary = listOfNotNull(program?.resumedAt, program?.currentPhase?.startDate).maxOrNull()
+        val rows = TrainingStore.rows(context).filter { it.date <= today && (boundary == null || it.date >= boundary) }
         if (rows.isEmpty()) return null
         val weights = db.weightDao().all().mapNotNull { w ->
             runCatching { LocalDate.parse(w.date) to w.weight }.getOrNull()
+        }.filter { (date, weight) ->
+            date <= today && (boundary == null || date >= boundary) && weight in 30.0..300.0
         }.sortedBy { it.first }
         // Вес на дату: последнее взвешивание не позже неё, иначе самое раннее.
         val bodyweightAt = { d: LocalDate -> (weights.lastOrNull { !it.first.isAfter(d) } ?: weights.firstOrNull())?.second }
         val phase = program?.currentPhase
-        val blockStart = if (phase != null && phase.type == FatBurnProgram.PhaseType.BLOCK) phase.startDate else null
+        val blockStart = boundary?.takeIf { phase?.type == FatBurnProgram.PhaseType.BLOCK }
         val deload = program != null && phase?.type == FatBurnProgram.PhaseType.BREAK &&
             FatBurnProgram.daysInPhase(program, today) < 7
         // Прошлые чек-ины, новые первыми; сегодняшний (если чек-ин переделывают) не в счёт.
-        val history = db.checkInDao().all().filter { it.date < today.toString() }.sortedByDescending { it.date }
+        val history = db.checkInDao().all().filter {
+            it.date < today.toString() && (boundary == null || it.date >= boundary.toString()) &&
+                (program?.resumedAt == null || it.date > program.resumedAt.toString())
+        }.sortedByDescending { it.date }
         val report = StrengthAnalyzer.analyze(
             rows = rows,
             today = today,
@@ -782,33 +836,41 @@ object FatBurnPlanSync {
         settings: SettingsEntity,
         target: Double,
         today: LocalDate,
-        usePrevious: Boolean
+        usePrevious: Boolean,
+        status: CutCalibration.Status? = null,
+        updateFat: Boolean = false
     ): FatBurnPlanner.Input? {
-        val latest = db.weightDao().latestOnOrBefore(today.toString())?.weight?.takeIf { it in 30.0..300.0 } ?: return null
         val program = settings.fatBurnProgramState
         val resumed = program?.resumedAt
-        // Вес и процент жира — по трендам (3.28): одно взвешивание или один замер лентой
-        // не должны сдвигать сухую массу, белок и минимум калорий.
-        val weight = Trend.smooth(
-            db.weightDao().since(maxOf(today.minusDays(90), resumed ?: LocalDate.MIN).toString()).mapNotNull { w ->
-                if (w.date > today.toString() || w.weight !in 30.0..300.0) return@mapNotNull null
-                runCatching { FatBurnPlanner.DayValue(LocalDate.parse(w.date), w.weight) }.getOrNull()
-            }
-        ).lastOrNull()?.trend ?: latest
+        val measurements = if (status == null) db.bodyMeasurementDao().all().filter { it.date <= today.toString() } else emptyList()
+        val state = status ?: calibrationStatus(program, today,
+            db.weightDao().since(today.minusDays(90).toString()), measurements)
+        val weight = when {
+            program?.paused == true && program.pauseWeightKg != null -> program.pauseWeightKg
+            state.stableWeight != null -> state.stableWeight
+            resumed != null -> program.pauseWeightKg ?: program.startWeight
+            else -> db.weightDao().latestOnOrBefore(today.toString())?.weight
+        }?.takeIf { it in 30.0..300.0 } ?: return null
         val start = maxOf(today.minusDays(FatBurnPlanner.WINDOW_DAYS), resumed ?: LocalDate.MIN)
-        val weights = db.weightDao().since(start.toString()).mapNotNull { w ->
-            runCatching { FatBurnPlanner.DayValue(LocalDate.parse(w.date), w.weight) }.getOrNull()
-        }
+        val weights = state.weightPoints.filter { it.date >= start }.map { FatBurnPlanner.DayValue(it.date, it.raw) }
         val calories = db.mealDao().mealsBetween(start.toString(), today.toString())
             .groupBy { it.date }
             .mapNotNull { (date, meals) ->
                 val goal = meals.firstNotNullOfOrNull { it.dailyGoalSnapshot?.takeIf { kcal -> kcal > 0 } }
                 runCatching { FatBurnPlanner.DayValue(LocalDate.parse(date), meals.sumOf { it.calories }, goal) }.getOrNull()
             }
-        val fatPercent = fatTrendNow(db.bodyMeasurementDao().all())?.takeIf { it > 0 }
+        val fatPercent = when {
+            updateFat && state.confirmFat != null && state.weightReady -> state.trendFat
+            program?.paused == true -> program.pauseFatPercent ?: program.currentPhase?.startFat ?: program.startFat
+            program?.calibratedFatPercent != null -> program.calibratedFatPercent
+            resumed != null -> program.pauseFatPercent ?: program.currentPhase?.startFat ?: program.startFat
+            program != null -> program.currentPhase?.startFat ?: program.startFat
+            else -> fatTrendNow(measurements)
+        }
         // Активность: по шагам за 2 недели, если шаги включены и их хватает, иначе из «О себе».
-        val steps = if (settings.stepsEnabled) {
-            db.dayActivityDao().between(today.minusDays(14).toString(), today.minusDays(1).toString()).mapNotNull { it.steps }
+        val stepStart = maxOf(today.minusDays(14), resumed ?: LocalDate.MIN)
+        val steps = if (settings.stepsEnabled && stepStart < today) {
+            db.dayActivityDao().between(stepStart.toString(), today.minusDays(1).toString()).mapNotNull { it.steps }
         } else emptyList()
         val activity = FatBurnPlanner.activityFromSteps(steps) ?: FatBurnPlanner.activityFromText(settings.userContext)
         val phaseStart = listOfNotNull(program?.currentPhase?.startDate, resumed).maxOrNull()

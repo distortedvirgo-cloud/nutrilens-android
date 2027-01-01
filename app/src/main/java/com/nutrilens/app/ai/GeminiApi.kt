@@ -143,6 +143,7 @@ class GeminiApi(private val apiKey: String) {
                         put("reasoning", buildJsonObject { put("type", "STRING") })
                         put("clarification", buildJsonObject { put("type", "STRING") })
                         put("confidence_score", buildJsonObject { put("type", "NUMBER") })
+                        put("balance_support", buildJsonObject { put("type", "STRING") })
                         put("health_score", buildJsonObject { put("type", "NUMBER") })
                         put("health_note", buildJsonObject { put("type", "STRING") })
                         putJsonObject("items") {
@@ -200,7 +201,7 @@ class GeminiApi(private val apiKey: String) {
                         buildJsonArray {
                             add("reasoning"); add("items"); add("name")
                             add("calories"); add("protein"); add("fat"); add("carbs")
-                            add("aiThoughts"); add("clarification"); add("confidence_score"); add("health_score"); add("health_note")
+                            add("aiThoughts"); add("clarification"); add("confidence_score"); add("balance_support"); add("health_score"); add("health_note")
                         }
                     )
                     put(

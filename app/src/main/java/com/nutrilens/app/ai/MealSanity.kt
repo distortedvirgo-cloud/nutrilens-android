@@ -140,12 +140,15 @@ fun finalizeMeal(result: MealAnalysisResult): MealAnalysisResult {
     val name = result.name.trim().ifBlank {
         items.map { it.name }.filter { it.isNotEmpty() }.joinToString(", ").ifBlank { "Приём пищи" }
     }
+    val balance = if (duplicate || conflict || drift || missing || rows.any { it.item.calories <= 0 }) null
+        else macroBalance(calories, p, f, c)
+    val assessment = mealScore(result, balance)
     return result.copy(
         name = name,
         calories = calories.clean().roundToInt().toDouble(),
         protein = round1(p.clean()), fat = round1(f.clean()), carbs = round1(c.clean()),
         confidenceScore = if (confidence == 0.0) 0.0 else confidence.coerceIn(1.0, if (warning.isEmpty()) 10.0 else 5.0),
-        healthScore = result.healthScore?.clean()?.coerceAtMost(100.0),
+        healthScore = assessment.score, healthNote = assessment.note, balanceSupport = "",
         aiThoughts = if (warning.isEmpty() || calories <= 0) result.aiThoughts
             else CHECK_ESTIMATE + " " + warning.joinToString(" "),
         // A contradictory detail table is more confusing than a single marked estimate.

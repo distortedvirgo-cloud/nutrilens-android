@@ -459,9 +459,22 @@ export async function lastCheckin(): Promise<CheckIn | undefined> {
   return (await checkins()).at(-1)
 }
 
-export async function putCheckin(c: CheckIn): Promise<void> {
-  await (await db()).put('checkins', c)
+/** Итоги, даты и обновлённый путь должны пережить перезапуск как одно целое. */
+export async function savePlanCheckin(fatPlan: FatPlan, program: Program | null, c: CheckIn): Promise<CheckIn> {
+  const tx = (await db()).transaction(['settings', 'checkins'], 'readwrite')
+  const settings = tx.objectStore('settings')
+  const history = tx.objectStore('checkins')
+  // Соседняя вкладка могла успеть завершить чек-ин или изменить программу.
+  const existing = await history.get(c.date)
+  if (existing) return existing
+  const current = await settings.get(1)
+  if (!current || current.program?.pausedSince || current.program?.resumedAt !== program?.resumedAt ||
+      current.program?.startDate !== program?.startDate || current.targetFatPercent !== fatPlan.target) {
+    throw new Error('План изменился. Открой чек-ин заново.')
+  }
+  await Promise.all([settings.put({ ...current, fatPlan, program }), history.add(c), tx.done])
   notifyChanged()
+  return c
 }
 
 // ---------- Активность по дням: шаги и сон ----------

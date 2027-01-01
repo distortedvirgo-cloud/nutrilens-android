@@ -50,12 +50,14 @@ import com.nutrilens.app.data.FatBurnPlanSync
 import com.nutrilens.app.data.NutriLensDatabase
 import com.nutrilens.app.data.SettingsEntity
 import com.nutrilens.app.data.SettingsRepository
+import com.nutrilens.app.data.fatBurnProgramState
+import com.nutrilens.app.data.fatTrendPoints
 import com.nutrilens.app.data.programMinTarget
 import com.nutrilens.app.data.programWarnTarget
 import com.nutrilens.app.ui.theme.NutriTheme
 import com.nutrilens.app.insights.CheckInPlanner
 import com.nutrilens.app.insights.FatBurnPlanner
-import com.nutrilens.app.insights.Trend
+import com.nutrilens.app.insights.FatBurnProgram
 import com.nutrilens.app.ui.theme.macroPalette
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -91,10 +93,6 @@ class BodyFatViewModel(application: Application) : AndroidViewModel(application)
     private val _lastWeight = MutableStateFlow<Double?>(null)
     val lastWeight: StateFlow<Double?> = _lastWeight.asStateFlow()
 
-    /** Сглаженный тренд веса за 90 дней — для темпа в карточке плана. */
-    private val _weightTrend = MutableStateFlow<List<Trend.Point>>(emptyList())
-    val weightTrend: StateFlow<List<Trend.Point>> = _weightTrend.asStateFlow()
-
     /**
      * Живой расчёт плана для подробной карточки: темп и чего не хватает для точности.
      * Сами цифры плана берутся из settings — они меняются только при пересчёте.
@@ -105,12 +103,10 @@ class BodyFatViewModel(application: Application) : AndroidViewModel(application)
     init {
         viewModelScope.launch {
             _lastWeight.value = db.weightDao().latest()?.weight
-            reloadTrend()
         }
         viewModelScope.launch {
             DataEvents.changed.collect {
                 _lastWeight.value = db.weightDao().latest()?.weight
-                reloadTrend()
                 refreshPlan()
             }
         }
@@ -121,15 +117,6 @@ class BodyFatViewModel(application: Application) : AndroidViewModel(application)
                 .distinctUntilChanged()
                 .collect { refreshPlan() }
         }
-    }
-
-    private suspend fun reloadTrend() {
-        val since = LocalDate.now().minusDays(90).toString()
-        _weightTrend.value = Trend.smooth(
-            db.weightDao().since(since).mapNotNull { w ->
-                runCatching { FatBurnPlanner.DayValue(LocalDate.parse(w.date), w.weight) }.getOrNull()
-            }
-        )
     }
 
     private suspend fun refreshPlan() {
@@ -685,7 +672,11 @@ fun BodyCompositionSection(modifier: Modifier = Modifier, viewModel: BodyFatView
     if (settings.targetFatPercent == null && measurements.isEmpty()) return
 
     Column(modifier) {
-        BodyCompositionCard(settings, measurements, lastWeight, onAdd = { showSheet = true })
+        val today = LocalDate.now()
+        val recorded = remember(measurements, today) {
+            measurements.filter { it.date <= today.toString() && it.fatPercent in 3.0..60.0 }
+        }
+        BodyCompositionCard(settings, recorded, lastWeight, onAdd = { showSheet = true })
         Spacer(Modifier.height(16.dp))
     }
 
@@ -738,34 +729,41 @@ private fun BodyCompositionDetails(
     settings: SettingsEntity,
     measurements: List<BodyMeasurementEntity>,
     latest: BodyMeasurementEntity,
-    weight: Double?,
+    lastWeight: Double?,
     onAdd: () -> Unit
 ) {
     val palette = macroPalette()
     val c = NutriTheme.colors
     val target = settings.targetFatPercent
-    // Главное число — сглаженный тренд: один замер лентой гуляет на ±1%, тренд — нет.
-    val fatTrend = remember(measurements) {
-        Trend.smoothByCount(
-            measurements.mapNotNull { m ->
-                runCatching { FatBurnPlanner.DayValue(LocalDate.parse(m.date), m.fatPercent) }.getOrNull()
-            }
-        )
+    val program = remember(settings.fatBurnProgram, target) { settings.fatBurnProgramState }
+    val today = LocalDate.now()
+    val status = program?.let { liveCalibrationStatus(it, today) }
+    val fatTrend = remember(measurements) { fatTrendPoints(measurements) }
+    val confirmed = status?.confirmFat != null && program?.paused != true
+    val current = when {
+        program == null -> fatTrend.lastOrNull()?.trend
+        confirmed -> status?.trendFat
+        else -> null
+    }
+    val weight = when {
+        program == null -> lastWeight
+        confirmed -> status?.recentWeight(today)
+        else -> null
     }
     Column {
-        val fat = fatTrend.lastOrNull()?.trend ?: latest.fatPercent
+        val fat = current ?: latest.fatPercent
         Spacer(Modifier.height(14.dp))
         Row(verticalAlignment = Alignment.Bottom) {
             DisplayNumber("${BodyComposition.fmt1(fat)}%", size = 36, color = palette.protein)
             Spacer(Modifier.width(8.dp))
             Text(
-                "жира, тренд" + (target?.let { " · цель ${BodyComposition.fmt1(it)}%" } ?: ""),
+                (if (current == null) "жира, последний замер" else "жира, тренд") + (target?.let { " · цель ${BodyComposition.fmt1(it)}%" } ?: ""),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(bottom = 4.dp)
             )
         }
-        if (measurements.size >= 2) {
+        if (current != null && measurements.size >= 2) {
             Text(
                 "Последний замер ${BodyComposition.fmt1(latest.fatPercent)}%",
                 style = MaterialTheme.typography.bodySmall,
@@ -781,14 +779,18 @@ private fun BodyCompositionDetails(
         } else {
             Spacer(Modifier.height(8.dp))
             Text(
-                "Запиши вес — покажем, сколько в нём жира и мышц.",
+                when {
+                    program?.paused == true -> "На паузе сохраняем замеры. План уточним после возвращения."
+                    program != null -> "Для расчёта состава тела нужны свежие взвешивания и два близких замера с интервалом от трёх дней."
+                    else -> "Запиши вес, чтобы оценить жировую и сухую массу."
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
 
-        if (target != null) {
-            val start = measurements.first().fatPercent
+        if (target != null && current != null) {
+            val start = program?.startFat ?: measurements.first().fatPercent
             val progress = BodyComposition.goalProgress(start, fat, target)
             Spacer(Modifier.height(16.dp))
             Row {
@@ -829,24 +831,26 @@ private fun BodyCompositionDetails(
             }
             if (weight != null) {
                 val toLose = BodyComposition.fatToLose(weight, fat, target)
-                val weeks = BodyComposition.etaWeeks(weight, toLose)
+                val forecast = program?.let { FatBurnProgram.forecast(it, today) }
                 Spacer(Modifier.height(12.dp))
                 TonalSection(color = palette.protein) {
-                    if (weeks == null) {
+                    if (toLose <= 0.05 || program?.currentPhase?.type == FatBurnProgram.PhaseType.MAINTENANCE) {
                         Text(
-                            "Цель достигнута — держи белок и силовые, чтобы закрепить",
+                            if (toLose <= 0.05) "По замерам ты у цели. Сверим её на чек-ине." else "Сейчас идёт удержание. Продолжай отмечать вес и замеры.",
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                     } else {
                         Text(
-                            "При сохранении мышц ≈ ${BodyComposition.targetWeight(weight, fat, target).roundToInt()} кг",
+                            "При той же сухой массе ориентир ≈ ${BodyComposition.targetWeight(weight, fat, target).roundToInt()} кг",
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            "Сбросить ≈ ${BodyComposition.fmt1(toLose)} кг жира · ${BodyComposition.etaText(weeks)} в спокойном темпе",
+                            if (forecast != null && (program?.resumedAt == null || program.calibratedAt != null))
+                                "По этапам программы · ${FatBurnProgram.rangeText(forecast)}"
+                            else "Срок уточним на чек-ине.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -855,9 +859,9 @@ private fun BodyCompositionDetails(
             }
         }
 
-        if (measurements.size >= 2) {
+        if (fatTrend.size >= 2) {
             Spacer(Modifier.height(16.dp))
-            Text("Тренд процента жира", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
+            Text("История замеров жира", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
             Spacer(Modifier.height(8.dp))
             val shown = fatTrend.takeLast(30)
             TrendLineChart(shown.map { it.trend }, palette.protein, unit = "%", raw = shown.map { it.raw })

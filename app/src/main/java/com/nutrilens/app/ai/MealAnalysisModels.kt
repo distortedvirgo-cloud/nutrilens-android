@@ -45,7 +45,10 @@ data class MealAnalysisResult(
     @SerialName("health_note") val healthNote: String? = null,
     val items: List<AnalyzedItemResult> = emptyList(),
     @Serializable(with = StringOrListSerializer::class)
-    val clarification: String = ""
+    val clarification: String = "",
+    // Optional evidence for the initial calibration only, never persisted to the diary.
+    @Serializable(with = StringOrListSerializer::class)
+    @SerialName("balance_support") val balanceSupport: String = ""
 )
 
 /**

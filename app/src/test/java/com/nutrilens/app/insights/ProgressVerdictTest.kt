@@ -58,4 +58,40 @@ class ProgressVerdictTest {
         val r = ProgressVerdict.evaluate(input(emptyList(), waist = emptyList()))
         assertEquals(Level.UNKNOWN, r.level)
     }
+
+    @Test fun `после паузы старые недели и весы не выдают сигнал плато`() {
+        val history = listOf(week(0, 0.1), week(7, 0.1, strength = "red"), week(14, 0.0))
+        val r = ProgressVerdict.evaluate(input(history).copy(stageStart = today.minusDays(5)))
+        assertEquals(Level.UNKNOWN, r.level)
+        assertTrue(r.items.all { it.level == Level.UNKNOWN })
+        assertTrue(r.sinceStart!!.contains("6 недель"))
+        val first = ProgressVerdict.evaluate(input(history).copy(stageStart = today.minusDays(7)))
+        assertEquals(Level.WATCH, first.level)
+        assertEquals("7 из 7 дней с едой", first.items.first { it.kind == ProgressVerdict.Kind.DIARY }.value)
+    }
+
+    @Test fun `пауза и будущие оценки не переиспользуют старые сигналы`() {
+        val historical = listOf(week(0, 0.1, strength = "red"))
+        val paused = ProgressVerdict.evaluate(input(historical).copy(paused = true, atMaintenance = true))
+        assertEquals(Level.UNKNOWN, paused.level)
+        assertTrue(paused.headline.contains("паузе"))
+        val future = ProgressVerdict.evaluate(input(listOf(week(-1, 0.2), week(22, 0.1))))
+        assertEquals(Level.UNKNOWN, future.level)
+    }
+
+    @Test fun `одни привычки без измерений не подтверждают изменение состава тела`() {
+        val r = ProgressVerdict.evaluate(input(listOf(week(0, null, strength = null)), waist = emptyList()))
+        assertEquals(Level.UNKNOWN, r.level)
+        assertNull(r.focus)
+    }
+
+    @Test fun `свежий рост талии требует повторного замера, устаревшие точки не определяют итог`() {
+        val recent = listOf(week(0, 0.6))
+        val r = ProgressVerdict.evaluate(input(recent, listOf(today.minusWeeks(4) to 92.0, today to 94.0)))
+        val waist = r.items.first { it.kind == ProgressVerdict.Kind.WAIST }
+        assertEquals(Level.WATCH, waist.level)
+        assertTrue(waist.hint.contains("Повтори замер"))
+        val old = ProgressVerdict.evaluate(input(recent, listOf(today.minusWeeks(5) to 92.0, today.minusWeeks(2) to 94.0, today.plusDays(1) to 95.0)))
+        assertEquals(Level.UNKNOWN, old.items.first { it.kind == ProgressVerdict.Kind.WAIST }.level)
+    }
 }

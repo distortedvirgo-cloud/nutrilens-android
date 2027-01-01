@@ -10,7 +10,7 @@ import { SCORE, clampStepGoal, fmtInt } from '../data/dayscore'
 import {
   type Program, PROGRAM, activeDays, blockCount, currentPhase, forecast, phaseName, programSummary, targetFloor
 } from '../data/program'
-import { endProgram, previewProgram, setPace, startProgram, trendFatNow, updateProgram } from '../data/plan'
+import { endProgram, previewProgram, setPace, startProgram, updateProgram } from '../data/plan'
 import { iso } from '../data/insights'
 import { MeasureForm, TargetStepper } from './Body'
 import { dayMonth } from './Checkin'
@@ -525,7 +525,7 @@ function CompletedSummary({ p }: { p: Program }) {
   const sum = useData(async () => {
     const list = (await checkins()).filter((c) => c.date >= p.startDate && c.avgScore != null)
     const avg = list.length ? Math.round(list.reduce((a, c) => a + c.avgScore!, 0) / list.length) : null
-    return programSummary(p, today, await trendFatNow(), (await latestWeight())?.weight ?? null, avg)
+    return programSummary(p, today, p.calibratedFatPercent ?? currentPhase(p).startFat, (await getSettings()).fatPlan?.weight ?? null, avg)
   }, [], null)
   if (!sum) return <div style={{ height: 300 }} />
   return (
@@ -537,7 +537,7 @@ function CompletedSummary({ p }: { p: Program }) {
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
         <Mini v={`${fmt1(sum.startFat)}% → ${sum.fatNow != null ? `${fmt1(sum.fatNow)}%` : '—'}`} l="процент жира" />
         <Mini v={weeksShort(sum.weeks)} l="в программе" />
-        <Mini v={sum.fatKgLost != null ? `${fmt1(Math.max(0, sum.fatKgLost))} кг` : '—'} l="жира ушло" />
+        <Mini v={sum.fatKgLost != null ? `${sum.fatKgLost < 0 ? '+' : sum.fatKgLost > 0 ? '−' : ''}${fmt1(Math.abs(sum.fatKgLost))} кг` : '—'} l="изменение массы жира" />
         <Mini v={sum.avgScore != null ? `${sum.avgScore}` : '—'} l="средняя оценка дня" />
       </div>
       <div className="small" style={{ fontSize: 14 }}>

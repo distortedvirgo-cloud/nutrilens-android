@@ -27,7 +27,6 @@ import com.nutrilens.app.data.fatBurnProgramState
 import com.nutrilens.app.data.nextCheckInDate
 import com.nutrilens.app.insights.FatBurnPlanner
 import com.nutrilens.app.insights.FatBurnProgram
-import com.nutrilens.app.insights.Trend
 import com.nutrilens.app.insights.hasFatBurnPlan
 import com.nutrilens.app.ui.theme.macroPalette
 import java.time.DayOfWeek
@@ -40,7 +39,7 @@ import kotlin.math.roundToInt
 /*
  * Режим «Сжигание жира»: бейдж в шапке «Сегодня», компактная карточка плана на
  * «Сегодня» и подробная — в Профиле. Цифры плана — из settings (меняются только
- * на недельном чек-ине), темп — по сглаженному тренду веса, «чего не хватает» —
+ * на недельном чек-ине), темп — по тем же данным, что в плане, «чего не хватает» —
  * из живого превью.
  */
 
@@ -165,7 +164,6 @@ private fun MacroInline(label: String, grams: Double?, color: androidx.compose.u
 fun FatBurnPlanSection(modifier: Modifier = Modifier, viewModel: BodyFatViewModel = viewModel()) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val preview by viewModel.planPreview.collectAsStateWithLifecycle()
-    val weightTrend by viewModel.weightTrend.collectAsStateWithLifecycle()
     if (settings.targetFatPercent == null) return
     val primary = MaterialTheme.colorScheme.primary
 
@@ -184,14 +182,14 @@ fun FatBurnPlanSection(modifier: Modifier = Modifier, viewModel: BodyFatViewMode
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             } else {
-                FatBurnPlanDetails(settings, preview, Trend.weeklyLossPercent(weightTrend))
+                FatBurnPlanDetails(settings, preview)
             }
         }
     }
 }
 
 @Composable
-private fun FatBurnPlanDetails(settings: SettingsEntity, preview: FatBurnPlanner.Plan?, trendWeekly: Double?) {
+private fun FatBurnPlanDetails(settings: SettingsEntity, preview: FatBurnPlanner.Plan?) {
     val palette = macroPalette()
     val primary = MaterialTheme.colorScheme.primary
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -219,11 +217,11 @@ private fun FatBurnPlanDetails(settings: SettingsEntity, preview: FatBurnPlanner
                 color = MaterialTheme.colorScheme.onSurface
             )
         }
-        preview?.let { p ->
-            // Фактический темп — по сглаженному тренду, как везде в приложении.
+        val program = settings.fatBurnProgramState
+        preview?.takeIf { program?.inActiveBlock != false }?.let { p ->
             Text(
-                "Темп: цель −${pct(p.targetWeeklyPercent)}% веса в неделю · " +
-                    (trendWeekly?.let { a ->
+                "Цель −${pct(p.targetWeeklyPercent)}% веса в неделю · " +
+                    (p.actualWeeklyPercent?.let { a ->
                         if (a >= 0) "по тренду −${pct(a)}%" else "по тренду +${pct(-a)}%"
                     } ?: "факт появится, когда накопятся взвешивания"),
                 style = MaterialTheme.typography.bodySmall,
@@ -247,9 +245,10 @@ private fun FatBurnPlanDetails(settings: SettingsEntity, preview: FatBurnPlanner
                 color = MaterialTheme.colorScheme.onSurface
             )
         }
+        if (program?.paused == true) return@Column
         preview?.data?.missingText?.let { missing ->
             Text(
-                "$missing — тогда расход будет считаться по твоим данным, а не по формуле.",
+                "$missing для уточнения расхода по дневнику.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -263,7 +262,7 @@ private fun FatBurnPlanDetails(settings: SettingsEntity, preview: FatBurnPlanner
         }
         Spacer(Modifier.height(2.dp))
         Text(
-            "Раз в неделю на чек-ине план подстраивается по тренду веса и записям еды. Точнее всего — после ~2 недель записей и 4+ взвешиваний.",
+            "Для оценки темпа нужны минимум четыре взвешивания за десять дней или дольше. Первые дни этапа пропускаем из-за колебаний воды.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.outline
         )

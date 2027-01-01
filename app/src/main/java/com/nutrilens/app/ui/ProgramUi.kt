@@ -40,6 +40,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -58,18 +59,22 @@ import com.nutrilens.app.data.NutriLensDatabase
 import com.nutrilens.app.data.SettingsEntity
 import com.nutrilens.app.data.SettingsRepository
 import com.nutrilens.app.data.WeightEntity
+import com.nutrilens.app.data.calibrationStatus
 import com.nutrilens.app.data.fatBurnProgramState
-import com.nutrilens.app.data.fatTrendNow
 import com.nutrilens.app.data.fatTrendPoints
 import com.nutrilens.app.data.programMinTarget
 import com.nutrilens.app.data.programWarnTarget
 import com.nutrilens.app.insights.CheckInPlanner
+import com.nutrilens.app.insights.CutCalibration
 import com.nutrilens.app.insights.FatBurnPlanner
 import com.nutrilens.app.insights.FatBurnProgram
 import com.nutrilens.app.insights.Trend
 import com.nutrilens.app.ui.theme.NutriTheme
 import com.nutrilens.app.ui.theme.macroPalette
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -114,7 +119,7 @@ data class ProgramWarningContext(
 
 /** Итог завершённой программы. */
 data class ProgramSummary(
-    val startFat: Double,
+    val startFat: Double?,
     val fatNow: Double?,
     val weeks: Int,
     val fatKgLost: Double?,
@@ -254,18 +259,33 @@ class FatBurnProgramViewModel(application: Application) : AndroidViewModel(appli
             _summary.value = try {
                 val program = settingsRepo.get().fatBurnProgramState
                 if (program == null) null else {
-                    val fatNow = fatTrendNow(db.bodyMeasurementDao().all())
-                    val weightNow = db.weightDao().latest()?.weight
                     val end = program.phases.lastOrNull { it.endedDate != null }?.endedDate ?: LocalDate.now()
                     val weeks = (ChronoUnit.DAYS.between(program.startDate, end) / 7.0).roundToInt().coerceAtLeast(1)
-                    val lost = if (fatNow != null && weightNow != null) {
-                        ((program.startWeight * program.startFat / 100 - weightNow * fatNow / 100) * 10).roundToInt() / 10.0
+                    val measurements = db.bodyMeasurementDao().all()
+                    val weights = db.weightDao().since(program.startDate.minusDays(3).toString())
+                    val status = calibrationStatus(program, end, weights, measurements)
+                    // При миграции стартовый процент мог быть подставлен по умолчанию.
+                    // Для итога нужны реальные записи на старте и сопоставимые замеры к финишу.
+                    val initial = measurements.lastOrNull {
+                        it.date in program.startDate.minusDays(7).toString()..program.startDate.toString() &&
+                            it.fatPercent in 3.0..60.0
+                    }
+                    val startWeight = weights.lastOrNull {
+                        it.date <= program.startDate.toString() && it.weight in 30.0..300.0
+                    }?.weight
+                    val fatNow = status.trendFat?.takeIf { status.confirmFat != null }
+                    val weightNow = status.recentWeight(end)
+                    val latest = measurements.lastOrNull { it.date == status.latestFat?.date?.toString() }
+                    val comparable = initial != null && latest != null &&
+                        (initial.manualFatPercent != null) == (latest.manualFatPercent != null)
+                    val lost = if (comparable && startWeight != null && fatNow != null && weightNow != null) {
+                        ((startWeight * initial!!.fatPercent - weightNow * fatNow) / 10.0).roundToInt() / 10.0
                     } else null
                     val scores = db.checkInDao().all()
-                        .filter { it.date >= program.startDate.toString() }
+                        .filter { it.date in program.startDate.toString()..end.toString() }
                         .mapNotNull { it.avgScore }
                     ProgramSummary(
-                        startFat = program.startFat,
+                        startFat = initial?.fatPercent?.takeIf { comparable },
                         fatNow = fatNow,
                         weeks = weeks,
                         fatKgLost = lost,
@@ -688,6 +708,68 @@ private fun PhaseLine(program: FatBurnProgram.Program, phase: FatBurnProgram.Pha
 
 // ---------- Профиль: пауза ----------
 
+/** Для текущих показателей не соединяем старый вес с сегодняшними обхватами. */
+internal fun CutCalibration.Status.recentWeight(today: LocalDate): Double? =
+    stableWeight?.takeIf { weightPoints.lastOrNull()?.date?.let { d -> d >= today.minusDays(7) } == true }
+
+@Composable
+internal fun liveCalibrationStatus(program: FatBurnProgram.Program, today: LocalDate): CutCalibration.Status? {
+    val context = LocalContext.current.applicationContext
+    val updates = remember(context, program, today) {
+        val db = NutriLensDatabase.getInstance(context)
+        db.observeChanges("weights", "body_measurements").map {
+            val weights = db.weightDao().since(today.minusDays(90).toString())
+            calibrationStatus(program, today, weights, db.bodyMeasurementDao().all())
+        }.flowOn(Dispatchers.IO)
+    }
+    return updates.collectAsStateWithLifecycle(initialValue = null).value
+}
+
+@Composable
+private fun ResumeCalibration(program: FatBurnProgram.Program) {
+    val resumed = program.resumedAt ?: return
+    if (program.calibratedAt != null || program.completed ||
+        program.currentPhase?.type == FatBurnProgram.PhaseType.MAINTENANCE) return
+    var today by remember { mutableStateOf(LocalDate.now()) }
+    ObserveCurrentDay { today = it }
+    val status = liveCalibrationStatus(program, today) ?: return
+    val begin = resumed.plusDays(CutCalibration.SETTLING_DAYS)
+    val weightOk = status.recentWeight(today) != null
+    val fatOk = status.confirmFat != null
+    val ready = weightOk && fatOk
+    TonalSection(color = MaterialTheme.colorScheme.primary) {
+        Text(
+            if (ready) "Замеры готовы к чек-ину" else "Настройка после паузы",
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Spacer(Modifier.height(4.dp))
+        val hint = when {
+            today < begin -> "Первые два дня вес может меняться из-за воды. С ${begin.format(PROGRAM_DAY_MONTH)} запиши три утренних веса и два замера тела за пять дней."
+            ready -> "На чек-ине проверим план и срок до цели. До него продолжай записывать еду и вес."
+            else -> buildList {
+                if (!weightOk) add(
+                    if (status.weightCount < 3) "Вес · ${status.weightCount} из 3. Взвешивайся утром. Между первым и последним взвешиванием нужно хотя бы 4 дня."
+                    else "Продолжай взвешиваться утром. Нужен свежий вес и хотя бы 4 дня от первого взвешивания."
+                )
+                if (!fatOk) add(
+                    if (status.fatCount < 2) "Замеры тела · ${status.fatCount} из 2. Повтори замер тем же способом с интервалом от 3 дней."
+                    else "Повтори замер в тех же условиях. Нужны два близких результата с интервалом от 3 дней, последний за эту неделю."
+                )
+            }.joinToString("\n")
+        }
+        Text(hint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
+        if (!ready) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "На чек-ине уточним план по свежим данным. Прибавка веса сама по себе не означает набор жира.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
 /** Пауза в секции режима: «Приостановить программу» / «Продолжить». */
 @Composable
 fun ProgramPauseBlock(settings: SettingsEntity, onPause: () -> Unit, onResume: () -> Unit) {
@@ -702,7 +784,7 @@ fun ProgramPauseBlock(settings: SettingsEntity, onPause: () -> Unit, onResume: (
                 color = MaterialTheme.colorScheme.onSurface
             )
             Text(
-                "Калории на поддержание веса. Этап и недельные чек-ины возобновятся вместе с программой.",
+                "Калории на поддержание веса. После паузы продолжим этап и сверим план со свежими замерами.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -710,6 +792,7 @@ fun ProgramPauseBlock(settings: SettingsEntity, onPause: () -> Unit, onResume: (
             GlowButton("Продолжить сушку", onClick = onResume, icon = Icons.Rounded.PlayArrow, modifier = Modifier.fillMaxWidth())
         }
     } else {
+        ResumeCalibration(program)
         SoftButton("Поставить сушку на паузу", onClick = onPause, icon = Icons.Rounded.Pause, modifier = Modifier.fillMaxWidth())
         Text(
             "На паузе калории перейдут на поддержание веса. Продолжить можно с того же этапа.",
@@ -816,17 +899,22 @@ fun ProgramCompletedCard(viewModel: FatBurnProgramViewModel, modifier: Modifier 
             )
             val s = summary
             if (s != null) {
-                val now = s.fatNow
                 Text(
-                    "Жир: ${BodyComposition.fmt1(s.startFat)}% → " + (now?.let { "${BodyComposition.fmt1(it)}%" } ?: "—"),
+                    when {
+                        s.fatNow == null -> "Для оценки доли жира не хватает свежих замеров"
+                        s.startFat == null -> "Доля жира к завершению ≈ ${BodyComposition.fmt1(s.fatNow)}%"
+                        else -> "Доля жира по замерам · ${BodyComposition.fmt1(s.startFat)}% → ${BodyComposition.fmt1(s.fatNow)}%"
+                    },
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TonalTile("${s.weeks}", plural(s.weeks, "неделя", "недели", "недель"), palette.carbs, Modifier.weight(1f))
-                    val lost = s.fatKgLost
-                    TonalTile(if (lost != null && lost > 0) "${BodyComposition.fmt1(lost)} кг" else "—", "жира ушло", palette.fat, Modifier.weight(1f))
+                    s.fatKgLost?.let { lost ->
+                        val delta = if (lost < 0) "+" else if (lost > 0) "−" else ""
+                        TonalTile("≈ $delta${BodyComposition.fmt1(kotlin.math.abs(lost))} кг", "жировая масса", palette.fat, Modifier.weight(1f))
+                    }
                     val avg = s.avgScore
                     TonalTile(avg?.let { "${it.roundToInt()}" } ?: "—", "оценка дня", palette.protein, Modifier.weight(1f))
                 }
@@ -857,8 +945,8 @@ fun ProgramTimelineSection(modifier: Modifier = Modifier, viewModel: FatBurnProg
     val segments = remember(program, today) { FatBurnProgram.timeline(program, today) }
     if (segments.isEmpty()) return
     val fraction = FatBurnProgram.todayFraction(segments, today)
-    val fatPoints = remember(measurements, program.startDate) {
-        fatTrendPoints(measurements).filter { !it.date.isBefore(program.startDate) }
+    val fatPoints = remember(measurements, program.startDate, today) {
+        fatTrendPoints(measurements.filter { it.date in program.startDate.toString()..today.toString() })
     }
     val forecast = FatBurnProgram.forecast(program, today)
     val onSurface = MaterialTheme.colorScheme.onSurface
@@ -912,13 +1000,25 @@ fun ProgramTimelineSection(modifier: Modifier = Modifier, viewModel: FatBurnProg
                 }
                 Text(
                     when {
+                        program.paused -> "Прогноз обновится после паузы"
                         program.completed -> "Программа пройдена"
-                        forecast != null -> "Цель — примерно ${FatBurnProgram.rangeText(forecast)}"
-                        else -> "Цель достигнута — идёт удержание"
+                        forecast == null -> "Сейчас идёт удержание"
+                        program.resumedAt != null && program.calibratedAt == null ->
+                            "Предварительный срок · ${FatBurnProgram.rangeText(forecast)}. Уточним на чек-ине после новых замеров."
+                        else -> "Ориентир до цели · ${FatBurnProgram.rangeText(forecast)}"
                     },
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSurface
                 )
+                val updated = program.calibratedAt
+                val estimated = program.calibratedFatPercent
+                if (!program.paused && updated != null && estimated != null) {
+                    Text(
+                        "План уточнён ${updated.format(PROGRAM_DAY_MONTH)} · доля жира по замерам ≈ ${BodyComposition.fmt1(estimated)}%",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 if (fatPoints.size >= 2) {
                     Text("Тренд процента жира", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     val shown = fatPoints.takeLast(30)

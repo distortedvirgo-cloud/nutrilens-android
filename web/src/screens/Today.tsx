@@ -532,6 +532,11 @@ function PlanMini({ plan, deficitPlan, program, today, status, onOpen }: {
       {program && (
         <div className="small" style={{ paddingLeft: 50, color: 'var(--text)', fontWeight: 700 }}>{phaseLine(program, deficitPlan)}</div>
       )}
+      {program?.resumedAt && !program.calibratedAt && !program.pausedSince && !program.completedDate && (
+        <div className="small" style={{ paddingLeft: 50 }}>
+          После паузы уточним план по трём взвешиваниям и двум замерам процента жира. Подробности в «Прогрессе».
+        </div>
+      )}
       <div className="label num" style={{ paddingLeft: 50 }}>
         Расход ≈ {plan.tdee} ккал ({plan.observed ? 'по твоим данным' : 'по формуле'}) · чек-ин {program?.pausedSince ? 'после паузы' : status?.due ? 'ждёт' : checkinWhen(status?.next ?? plan.nextDate, today)}
       </div>
@@ -732,7 +737,7 @@ function Processing({ count, job }: { count: number; job: Job }) {
 
 export function MealRow({ meal, fav, onClick }: { meal: Meal; fav: boolean; onClick: () => void }) {
   const hs = healthScoreOf(meal)
-  const hc = hs >= 75 ? 'var(--primary)' : hs >= 50 ? 'var(--water-deep)' : hs >= 25 ? 'var(--tertiary)' : 'var(--error)'
+  const hc = hs == null ? undefined : hs >= 75 ? 'var(--primary)' : hs >= 50 ? 'var(--water-deep)' : hs >= 25 ? 'var(--tertiary)' : 'var(--error)'
   return (
     <button className="card r24 pressable row gap-14" onClick={onClick} style={{ padding: 10, textAlign: 'left' }}>
       {meal.photoIds[0]
@@ -742,9 +747,9 @@ export function MealRow({ meal, fav, onClick }: { meal: Meal; fav: boolean; onCl
         <div className="title ellipsis" style={{ fontSize: 15 }}>{meal.name}</div>
         <div className="row gap-8" style={{ marginTop: 2 }}>
           <span className="label num">{meal.time}</span>
-          <span className="row num" style={{ gap: 4, padding: '1px 7px', borderRadius: 999, fontSize: 12, fontWeight: 800, color: hc, background: `color-mix(in srgb, ${hc} 13%, transparent)` }}>
+          {hs != null && <span className="row num" style={{ gap: 4, padding: '1px 7px', borderRadius: 999, fontSize: 12, fontWeight: 800, color: hc, background: `color-mix(in srgb, ${hc} 13%, transparent)` }}>
             <span style={{ width: 6, height: 6, borderRadius: 3, background: hc }} />{hs}
-          </span>
+          </span>}
           {fav && <span style={{ color: 'var(--warn-to)' }}><IcStar size={14} /></span>}
         </div>
         <div className="row gap-10 label num" style={{ marginTop: 5 }}>

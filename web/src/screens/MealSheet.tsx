@@ -33,7 +33,7 @@ function MealBody({ mealId, onRefine }: { mealId: string; onRefine: (m: Meal) =>
 
   const selectedPhoto = photo && meal.photoIds.includes(photo) ? photo : meal.photoIds[0]
   const hs = healthScoreOf(meal)
-  const hc = hs >= 75 ? 'var(--primary)' : hs >= 50 ? 'var(--water-deep)' : hs >= 25 ? 'var(--tertiary)' : 'var(--error)'
+  const hc = hs == null ? undefined : hs >= 75 ? 'var(--primary)' : hs >= 50 ? 'var(--water-deep)' : hs >= 25 ? 'var(--tertiary)' : 'var(--error)'
 
   const weight = grams(meal)
   const manual = meal.aiThoughts.includes(MANUAL_NUTRITION)
@@ -72,13 +72,15 @@ function MealBody({ mealId, onRefine }: { mealId: string; onRefine: (m: Meal) =>
       </div>
       {caption && <div className="small" style={{ fontSize: 14 }}>{caption}</div>}
       <button className="btn btn-soft full" onClick={() => setEditing(meal)}><IcEdit size={18} />Порция и КБЖУ</button>
-      <div className="row gap-12" style={{ padding: 14, borderRadius: 18, background: `color-mix(in srgb, ${hc} 11%, transparent)` }}>
+      {hs != null && <div className="row gap-12" style={{ padding: 14, borderRadius: 18, background: `color-mix(in srgb, ${hc} 11%, transparent)` }}>
         <span className="num" style={{ fontSize: 22, fontWeight: 800, color: hc }}>{hs}</span>
         <div className="grow">
-          <div className="title">{healthLabel(hs)}</div>
-          {meal.healthNote && <div className="small">{meal.healthNote}</div>}
+          <div className="title">{meal.healthScore == null ? 'Баланс БЖУ' : healthLabel(hs)}</div>
+          {meal.healthScore == null
+            ? <div className="small">Учтены только пропорции белков, жиров и углеводов.</div>
+            : meal.healthNote && <div className="small">{meal.healthNote}</div>}
         </div>
-      </div>
+      </div>}
       {meal.items.length > 0 && (
         <div className="col">
           <div className="title" style={{ marginBottom: 6 }}>{fromRecipe(meal) && weight != null ? 'Готовая порция' : 'Состав'}{weight != null && ' · ' + amount(weight) + ' г'}</div>

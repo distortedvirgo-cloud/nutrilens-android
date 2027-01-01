@@ -2,14 +2,14 @@
 import { useState } from 'react'
 import { getSettings, mealsBetween, waterBetween, weightsBetween } from '../data/db'
 import { addDays, calcStreak, iso, parseIso, waterNorm } from '../data/insights'
-import { type BodyMeasurement, allMealDates, latestWeight, measurements } from '../data/db'
-import { composition, effectiveCalories, etaText, fatGoalOn, fmt1, livePlan, plural } from '../data/body'
-import { type DataStatus, type FatPlan, addIsoDays } from '../data/fatplan'
-import { type CheckIn, type TrendPoint, checkinWhen, trendChange, trendSeries } from '../data/checkin'
-import { type CheckinStatus, checkinStatus, dayGrades, planDataStatus } from '../data/plan'
+import { type BodyMeasurement, allMealDates, measurements } from '../data/db'
+import { composition, effectiveCalories, fatGoalOn, fmt1, livePlan, plural } from '../data/body'
+import { type FatPlan, addIsoDays } from '../data/fatplan'
+import { type CheckIn, type TrendPoint, checkinWhen, trendChange, trendByCount, trendSeries } from '../data/checkin'
+import { type CheckinStatus, type PlanDataStatus, checkinStatus, dayGrades, planDataStatus } from '../data/plan'
 import { type DayGrade, SCORE, averageScore, programWeeks } from '../data/dayscore'
 import { checkins } from '../data/db'
-import { CheckinHistory, CheckinResultSheet, LEVEL_COLOR } from './Checkin'
+import { CheckinHistory, CheckinResultSheet, LEVEL_COLOR, dayMonth } from './Checkin'
 import { Badge, Bar, Segmented, useData } from '../ui/kit'
 import { IcAlert, IcChart, IcDrop, IcFire, IcFood, IcInfo, IcPlus, IcRuler, IcScale, IcSpark, IcTarget } from '../ui/icons'
 import { MeasureSheet } from './Body'
@@ -46,7 +46,7 @@ export function ProgressScreen() {
     })
     const active = days.filter((d) => d.kcal > 0)
     const water = await waterBetween(start, end)
-    const w = (await latestWeight())?.weight ?? null
+    const w = (await weightsBetween('1900-01-01', end)).at(-1)?.weight ?? null
     // Тренд считаем с запасом в месяц до начала периода — чтобы линия не стартовала с сырой цифры.
     const trend = trendSeries((await weightsBetween(addIsoDays(start, -30), end)).map((x) => ({ date: x.date, value: x.weight })))
     return {
@@ -61,12 +61,12 @@ export function ProgressScreen() {
       waterNorm: waterNorm(w, false),
       weight: w,
       targetFat: fatGoalOn(settings) ? settings.targetFatPercent : null,
-      body: await measurements(),
+      body: (await measurements()).filter(m => m.date <= end),
       fatMode: fatGoalOn(settings),
       // В перерыве и удержании карточка плана показывает то, по чему живём сейчас — расход.
       plan: livePlan(settings),
       program: fatGoalOn(settings) ? settings.program : null,
-      status: fatGoalOn(settings) ? await planDataStatus() : null,
+      status: fatGoalOn(settings) && !settings.program?.pausedSince ? await planDataStatus(settings) : null,
       checkin: await checkinStatus(settings),
       checkins: fatGoalOn(settings) ? await checkins() : [],
       // Оценки дней: неделя — 7 дней, месяц и год — последние 4 недели (больше в полосу не влезет).
@@ -82,8 +82,8 @@ export function ProgressScreen() {
           <div className="small">Как проходит твой период</div>
         </div>
         <Segmented options={[[7, 'Неделя'], [30, 'Месяц'], [365, 'Год']]} value={period} onChange={setPeriod} />
-        {data?.program && <ProgramPath p={data.program} body={data.body} today={data.end} />}
-        {data?.fatMode && <PlanCard plan={data.plan} status={data.status} checkin={data.checkin} trend={data.trend} deficit={inDeficit(data.program)} />}
+        {data?.program && <ProgramPath p={data.program} status={data.status} today={data.end} />}
+        {data?.fatMode && <PlanCard plan={data.plan} status={data.status} checkin={data.checkin} paused={!!data.program?.pausedSince} deficit={inDeficit(data.program)} />}
         {data?.fatMode && data.grades && <ProgramCard grades={data.grades} checkins={data.checkins} today={data.end} />}
         {data && (data.targetFat != null || data.body.length > 0) && (
           <BodyCard list={data.body} weight={data.weight} target={data.targetFat} onMeasure={() => setMeasuring(true)} />
@@ -301,7 +301,7 @@ function BodyCard({ list, weight, target, onMeasure }: {
   }
   const days = Math.round((parseIso(iso(new Date())).getTime() - parseIso(last.date).getTime()) / 86400000)
   // Домашние замеры шумят на ±1–2% — главная цифра тоже тренд, сырой замер вторым.
-  const ft = trendSeries(list.map((m) => ({ date: m.date, value: m.fatPercent })))
+  const ft = trendByCount(list.map((m) => ({ date: m.date, value: m.fatPercent })))
   const now = ft.at(-1)?.value ?? last.fatPercent
   const c = weight != null ? composition(weight, now, target) : null
   const start = list[0].fatPercent
@@ -338,7 +338,7 @@ function BodyCard({ list, weight, target, onMeasure }: {
           {c?.targetWeight != null && (
             <div className="small">
               Вес при цели — при сохранении мышц ≈ <b className="num" style={{ color: 'var(--text)' }}>{Math.round(c.targetWeight)} кг</b>
-              {c.fatToLose! > 0.2 ? <> · сбросить ≈ {fmt1(c.fatToLose!)} кг жира, {etaText(c.etaWeeks!)}</> : <> · цель достигнута</>}
+              {c.fatToLose! > 0.2 && <> · по замерам осталось ≈ {fmt1(c.fatToLose!)} кг жира</>}
             </div>
           )}
         </div>
@@ -374,7 +374,7 @@ const rateText = (r: number) => `${r > 0 ? '−' : r < 0 ? '+' : ''}${fmt1(Math.
  * по живым цифрам, а не по сохранённому плану — иначе «нужно ещё 3 взвешивания»
  * висело бы до пересчёта.
  */
-function PlanCard({ plan, status, checkin, trend, deficit }: { plan: FatPlan | null; status: DataStatus | null; checkin: CheckinStatus | null; trend: TrendPoint[]; deficit: boolean }) {
+function PlanCard({ plan, status, checkin, paused, deficit }: { plan: FatPlan | null; status: PlanDataStatus | null; checkin: CheckinStatus | null; paused: boolean; deficit: boolean }) {
   const head = (
     <div className="row gap-12">
       <Badge tint="var(--primary)" size={40}><IcFire size={20} /></Badge>
@@ -393,8 +393,8 @@ function PlanCard({ plan, status, checkin, trend, deficit }: { plan: FatPlan | n
     )
   }
   const today = iso(new Date())
-  // Темп в интерфейсе — по тренду за 2 недели; МНК-наклон остаётся внутри расчёта плана.
-  const rate = trendChange(trend, addIsoDays(today, -14), today)?.pctPerWeek ?? null
+  // На карточке плана показываем только темп текущего этапа, без паузы.
+  const rate = status?.rate ?? null
   return (
     <div className="card pad-18 col gap-14">
       {head}
@@ -412,7 +412,7 @@ function PlanCard({ plan, status, checkin, trend, deficit }: { plan: FatPlan | n
       </div>
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
         <MiniStat v={deficit ? rateText(plan.targetRate) : 'держим вес'} l="цель темпа" color="var(--primary)" small />
-        <MiniStat v={rate != null ? rateText(rate) : '—'} l={rate != null ? 'по тренду, 2 недели' : 'факт — пока мало данных'} color="var(--text)" small />
+        <MiniStat v={rate != null ? rateText(rate) : '—'} l={paused ? 'пауза' : rate != null ? 'по тренду этапа' : 'пока мало данных'} color="var(--text)" small />
       </div>
       {deficit && plan.note && (
         <div className="row gap-10 small" style={{ padding: 12, borderRadius: 16, background: 'color-mix(in srgb, var(--primary) 10%, transparent)', alignItems: 'flex-start' }}>
@@ -427,9 +427,9 @@ function PlanCard({ plan, status, checkin, trend, deficit }: { plan: FatPlan | n
         </div>
       )}
       <div className="small" style={{ fontWeight: 700 }}>
-        {checkin?.due ? 'Чек-ин ждёт — открой «Сегодня»' : `Чек-ин — ${checkinWhen(checkin?.next ?? plan.nextDate, today)}`}
+        {paused ? 'Чек-ин после возобновления программы' : checkin?.due ? 'Чек-ин ждёт — открой «Сегодня»' : `Чек-ин — ${checkinWhen(checkin?.next ?? plan.nextDate, today)}`}
       </div>
-      {explain}
+      {!paused && explain}
     </div>
   )
 }
@@ -496,10 +496,12 @@ function ProgramCard({ grades, checkins: list, today }: { grades: Map<string, Da
  * зелёные, удержание — серое) с отметкой «ты здесь», тренд процента жира с
  * начала программы и прогноз вилкой дат — жир уходит неровно, одна дата врала бы.
  */
-function ProgramPath({ p, body, today }: { p: Program; body: BodyMeasurement[]; today: string }) {
+function ProgramPath({ p, status, today }: { p: Program; status: PlanDataStatus | null; today: string }) {
   const [list, setList] = useState(false)
-  const ft = trendSeries(body.map((m) => ({ date: m.date, value: m.fatPercent }))).filter((x) => x.date >= addIsoDays(p.startDate, -7))
-  const now = ft.at(-1)?.value ?? null
+  const pending = p.resumedAt && !p.calibratedAt && !p.pausedSince && !p.completedDate
+  const body = status?.evidence
+  const ft = body?.points ?? []
+  const baseline = p.pausedSince ? p.pauseFatPercent : p.calibratedFatPercent ?? p.pauseFatPercent
   const fc = forecast(p, today)
   return (
     <div className="card pad-18 col gap-14">
@@ -512,17 +514,32 @@ function ProgramPath({ p, body, today }: { p: Program; body: BodyMeasurement[]; 
       </div>
       <div className="row gap-8 num" style={{ alignItems: 'baseline', flexWrap: 'wrap' }}>
         <span className="h1">{fmt1(p.startFat)}% → {p.target}%</span>
-        {now != null && <span className="small">сейчас {fmt1(now)}%</span>}
+        {baseline != null && <span className="small">{p.pausedSince || pending ? 'до паузы' :
+          p.calibratedAt ? `на ${dayMonth(p.calibratedAt)}` : 'ориентир'} {fmt1(baseline)}%</span>}
       </div>
       <ProgramTimeline p={p} today={today} />
       {ft.length > 1 && (
         <LineChart values={ft.map((x) => x.value)} dots={ft.map((x) => x.raw)} color="var(--secondary)" id="pfill" minSpan={2}
-          label={`Тренд процента жира с начала программы: от ${fmt1(ft[0].value)}% до ${fmt1(now!)}%`} />
+          label={`Свежие замеры этапа. От ${fmt1(ft[0].value)}% до ${fmt1(ft.at(-1)!.value)}%`} />
       )}
-      {ft.length <= 1 && <div className="small">Тренд жира появится после второго замера — мерь раз в неделю на чек-ине.</div>}
-      {fc
-        ? <div className="small num">Цель — примерно <b style={{ color: 'var(--text)' }}>{fc.text}</b> (через {fc.loWeeks}–{fc.hiWeeks} {plural(fc.hiWeeks, 'неделю', 'недели', 'недель')})</div>
-        : <div className="small">{p.completedDate ? 'Программа завершена — ты на удержании.' : `Цель достигнута — ${PROGRAM.maintenanceWeeks} недели удержания закрепляют результат.`}</div>}
+      {pending && (
+        <div className="col gap-6 small" style={{ background: 'var(--surface-low)', borderRadius: 14, padding: 12 }}>
+          <b style={{ color: 'var(--text)' }}>Калибровка после паузы</b>
+          <div>Первые два дня пропускаем из-за колебаний воды. Прибавка веса сама по себе не говорит о наборе жира.</div>
+          <div>{body?.weightReady ? 'Взвешиваний достаточно.' :
+            `С ${dayMonth(addIsoDays(p.resumedAt!, 2))} нужно 3 утренних взвешивания с интервалом от 4 дней между первым и последним. Записано ${body?.weights.length ?? 0}.`}</div>
+          <div>{body?.confirmFat != null ? 'Пара замеров процента жира есть.' :
+            'Нужны два замера процента жира за 21 день с интервалом от 3 дней. Последний — за неделю, расхождение — до 2 п. п.'}</div>
+          {body?.trendFat != null && <div>На ближайшем чек-ине пересчитаем БЖУ и срок.</div>}
+        </div>
+      )}
+      {!pending && !p.pausedSince && !p.completedDate && body?.confirmFat == null &&
+        <div className="small">Для уточнения цели сделай два замера процента жира с интервалом от трёх дней. Удобно измерять раз в неделю утром.</div>}
+      {p.pausedSince
+        ? <div className="small">Сроки пересчитаем после паузы. Записи в дневнике сохраняются.</div>
+        : fc
+          ? <div className="small num">{pending ? 'Предварительный прогноз' : 'Ориентир до цели'} — <b style={{ color: 'var(--text)' }}>{fc.text}</b> (через {fc.loWeeks}–{fc.hiWeeks} {plural(fc.hiWeeks, 'неделю', 'недели', 'недель')})</div>
+          : <div className="small">{p.completedDate ? 'Программа завершена — ты на удержании.' : `Цель достигнута — ${PROGRAM.maintenanceWeeks} недели удержания закрепляют результат.`}</div>}
       <button className="btn btn-soft full sm" aria-expanded={list} onClick={() => setList(!list)}>{list ? 'Скрыть этапы' : 'Все этапы'}</button>
       {list && <PhaseList p={p} today={today} />}
       <div className="label">Перерывы — обязательная часть плана: 2 недели на уровне расхода дают отдых телу и голове. Этапы меняются на чек-ине.</div>

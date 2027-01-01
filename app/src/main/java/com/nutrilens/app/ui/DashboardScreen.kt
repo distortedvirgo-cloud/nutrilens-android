@@ -1,5 +1,6 @@
 package com.nutrilens.app.ui
 
+import com.nutrilens.app.ai.healthScoreOf
 import com.nutrilens.app.insights.effectiveDailyGoal
 import androidx.compose.material.icons.rounded.Refresh
 import android.app.Application
@@ -1428,8 +1429,10 @@ private fun MealCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    Spacer(Modifier.width(8.dp))
-                    HealthBadge(score = healthScoreOf(meal.meal))
+                    healthScoreOf(meal.meal)?.let { score ->
+                        Spacer(Modifier.width(8.dp))
+                        HealthBadge(score)
+                    }
                 }
                 Spacer(Modifier.height(6.dp))
                 if (refining) {
@@ -1532,32 +1535,6 @@ private fun MealThumbnail(meal: MealWithImages) {
     }
 }
 
-/**
- * Оценка полезности блюда для пользователя (0–100). Если ИИ вернул
- * health_score — его и показываем; старые записи без неё получают
- * справедливый детерминированный прогноз по БЖУ (не хуже случайного нуля).
- */
-private fun healthScoreOf(meal: MealEntity): Int {
-    meal.healthScore?.let { return it.coerceIn(0, 100) }
-    val total = meal.calories.takeIf { it > 0 } ?: return 50
-    val proteinShare = (meal.protein * 4) / total
-    val fatShare = (meal.fat * 9) / total
-    val carbShare = (meal.carbs * 4) / total
-    var score = 55.0
-    when {
-        proteinShare in 0.18..0.42 -> score += 15
-        proteinShare in 0.10..0.18 -> score += 5
-        proteinShare < 0.10 || proteinShare > 0.50 -> score -= 10
-    }
-    when {
-        fatShare > 0.45 -> score -= 20
-        fatShare > 0.35 -> score -= 8
-        fatShare < 0.25 -> score += 5
-    }
-    if (carbShare > 0.70) score -= 8
-    return score.roundToInt().coerceIn(5, 95)
-}
-
 @Composable
 private fun healthBandColor(score: Int): Color = when {
     score >= 75 -> NutriTheme.colors.success
@@ -1567,10 +1544,11 @@ private fun healthBandColor(score: Int): Color = when {
 }
 
 private fun healthBandLabel(score: Int): String = when {
+    score >= 90 -> "Отличный состав"
     score >= 75 -> "Сбалансированный состав"
-    score >= 50 -> "Нейтральный состав"
-    score >= 25 -> "Плотное блюдо"
-    else -> "Тяжёлое блюдо"
+    score >= 60 -> "Хороший состав"
+    score >= 40 -> "Нейтральный состав"
+    else -> "Состав с ограничениями"
 }
 
 /** Компактная оценка состава: тонированная пилюля «● 82». */
@@ -1602,7 +1580,7 @@ private fun HealthBadge(score: Int) {
 
 /** Оценка состава: счёт 0–100 с цветом зоны, подписью и нейтральной заметкой ИИ. */
 @Composable
-private fun MealHealthSection(score: Int, note: String?) {
+private fun MealHealthSection(score: Int, note: String?, macrosOnly: Boolean) {
     val color = healthBandColor(score)
     TonalSection(color = color) {
         run {
@@ -1620,7 +1598,7 @@ private fun MealHealthSection(score: Int, note: String?) {
                 )
                 Spacer(Modifier.width(10.dp))
                 Text(
-                    text = healthBandLabel(score),
+                    text = if (macrosOnly) "Баланс БЖУ" else healthBandLabel(score),
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface
@@ -1744,8 +1722,12 @@ private fun MealDetailsDialog(
             }
             Spacer(Modifier.height(12.dp))
             SoftButton("Порция и КБЖУ", onEdit, Modifier.fillMaxWidth())
-            Spacer(Modifier.height(12.dp))
-            MealHealthSection(score = healthScoreOf(m), note = m.healthNote)
+            healthScoreOf(m)?.let { score ->
+                Spacer(Modifier.height(12.dp))
+                val macrosOnly = m.healthScore == null
+                val note = if (macrosOnly) "Учтены только пропорции белков, жиров и углеводов." else m.healthNote
+                MealHealthSection(score, note, macrosOnly)
+            }
             if (items.isNotEmpty()) {
                 Spacer(Modifier.height(20.dp))
                 val portion = MealPortion(m, items)

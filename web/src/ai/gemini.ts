@@ -31,7 +31,7 @@ const SCHEMA = {
   type: 'OBJECT',
   properties: {
     name: S, calories: N, protein: N, fat: N, carbs: N, aiThoughts: S, reasoning: S,
-    clarification: S, confidence_score: N, health_score: N, health_note: S,
+    clarification: S, confidence_score: N, balance_support: S, health_score: N, health_note: S,
     items: {
       type: 'ARRAY',
       items: {
@@ -47,7 +47,7 @@ const SCHEMA = {
       }
     }
   },
-  propertyOrdering: ['reasoning', 'items', 'name', 'calories', 'protein', 'fat', 'carbs', 'aiThoughts', 'clarification', 'confidence_score', 'health_score', 'health_note'],
+  propertyOrdering: ['reasoning', 'items', 'name', 'calories', 'protein', 'fat', 'carbs', 'aiThoughts', 'clarification', 'confidence_score', 'balance_support', 'health_score', 'health_note'],
   required: ['name', 'calories', 'protein', 'fat', 'carbs', 'aiThoughts', 'reasoning', 'confidence_score', 'items']
 }
 
